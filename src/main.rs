@@ -2,10 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod automation;
 mod config;
 mod db;
 mod energy;
 mod idle;
+mod lifecycle;
 mod monitor;
 mod power;
 mod process_qos;
@@ -21,23 +23,62 @@ use std::sync::{mpsc, Arc, OnceLock, RwLock};
 
 const LOGO_PNG: &[u8] = include_bytes!("../planner.png");
 
-fn main() {
+fn main() -> std::process::ExitCode {
     setup_logging();
-    log::info!("PowerPlanner starting");
+    let mode = std::env::args_os().nth(1);
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--scheduled")) {
+        return match lifecycle::supervise() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(err) => {
+                log::error!("Scheduled PowerPlanner stopped: {err:#}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    match run(mode.as_deref() == Some(std::ffi::OsStr::new("--scheduled-worker"))) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            lifecycle::failed(&format!("{err:#}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(scheduled: bool) -> anyhow::Result<()> {
+    let Some(mut instance) = lifecycle::Instance::acquire()? else {
+        log::info!("PowerPlanner already running in this session");
+        return Ok(());
+    };
+    log::info!("PowerPlanner starting (scheduled: {scheduled})");
 
     // Step 1: Relocate check
-    if let relocate::RelocateAction::Needed { suggested } = relocate::check() {
-        if prompt_relocate(&suggested) && relocate::copy_exe_to(&suggested).is_ok() {
-            let _ = relocate::launch_detached(&suggested);
+    if !scheduled {
+        if let relocate::RelocateAction::Needed { suggested } = relocate::check() {
+            if prompt_relocate(&suggested) {
+                match relocate::copy_exe_to(&suggested) {
+                    Ok(()) => {
+                        drop(instance);
+                        match relocate::launch_detached(&suggested) {
+                            Ok(()) => return Ok(()),
+                            Err(err) => log::warn!("Relocated copy could not start: {err:#}"),
+                        }
+                        let Some(reacquired) = lifecycle::Instance::acquire()? else {
+                            return Ok(());
+                        };
+                        instance = reacquired;
+                    }
+                    Err(err) => log::warn!("Could not copy PowerPlanner: {err:#}"),
+                }
+            }
         }
-        return;
     }
+    let _instance = instance;
 
     // Step 2: Config
     let (mut config, is_first_run) = config::load_or_default();
 
     // Step 3: Database
-    let db_conn = db::open().expect("Failed to open history database");
+    let db_conn = db::open()?;
 
     // Step 4: Power API
     let power: Arc<dyn PowerApi> = Arc::new(WindowsPowerApi);
@@ -56,9 +97,7 @@ fn main() {
         log::info!("First run — config written with runtime power plan defaults");
     }
 
-    // Step 5b: Sync autostart state once at startup (avoids per-frame subprocess/Win32 calls)
-    config.autostart.registered = scheduler::is_registered();
-    config.autostart.is_elevated = scheduler::is_elevated();
+    // Step 5b: Task Scheduler status is checked asynchronously by the UI.
 
     // Step 7: Build shared AppState; pre-populate history from DB so it survives restarts
     let initial_plan = active_plan.or_else(|| power.get_active_plan().ok());
@@ -83,15 +122,31 @@ fn main() {
     // Step 8: Spawn monitor thread
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let repaint_ctx: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
-    {
-        let state = Arc::clone(&app_state);
-        let power_clone = Arc::clone(&power);
-        let cfg = config.clone();
-        let ctx_holder = Arc::clone(&repaint_ctx);
-        std::thread::spawn(move || {
-            monitor::run(cfg, state, cmd_rx, db_conn, power_clone, ctx_holder);
-        });
-    }
+    let state = Arc::clone(&app_state);
+    let power_clone = Arc::clone(&power);
+    let cfg = config.clone();
+    let ctx_holder = Arc::clone(&repaint_ctx);
+    let monitor = std::thread::Builder::new()
+        .name("power-monitor".into())
+        .spawn(move || {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                monitor::run(cfg, state, cmd_rx, db_conn, power_clone, ctx_holder)
+            })) {
+                Ok(true) => {}
+                outcome => {
+                    let reason = match &outcome {
+                        Err(panic) => panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("unknown panic"),
+                        Ok(_) => "command channel closed",
+                    };
+                    lifecycle::failed(&format!("Power monitor stopped unexpectedly: {reason}"));
+                    std::process::exit(1);
+                }
+            }
+        })?;
 
     // Step 9: Log startup event
     if let Ok(conn) = db::open() {
@@ -141,17 +196,29 @@ fn main() {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let last_recovery = lifecycle::last_recovery(scheduled);
+    let monitor_cmd = cmd_tx.clone();
+    let gui = eframe::run_native(
         "PowerPlanner",
         options,
         Box::new(move |cc| {
             let _ = repaint_ctx.set(cc.egui_ctx.clone());
             Ok(Box::new(app::PowerPlannerApp::new(
-                app_state, cmd_tx, config, None,
+                app_state,
+                cmd_tx,
+                config,
+                None,
+                last_recovery,
             )))
         }),
-    )
-    .unwrap();
+    );
+    let _ = monitor_cmd.send(types::MonitorCommand::Stop);
+    monitor
+        .join()
+        .map_err(|_| anyhow::anyhow!("Power monitor could not shut down"))?;
+    gui.map_err(|err| anyhow::anyhow!("Desktop window failed: {err}"))?;
+    log::info!("PowerPlanner stopped");
+    Ok(())
 }
 
 fn setup_logging() {
@@ -194,7 +261,7 @@ fn prompt_relocate(suggested: &std::path::Path) -> bool {
         };
 
         let msg = format!(
-            "PowerPlanner needs a writable location for settings.\n\nMove to {}?",
+            "Run PowerPlanner from a writable location instead?\n\nCopy to {}?",
             suggested.display()
         );
         let msg_w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();

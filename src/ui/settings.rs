@@ -1,10 +1,12 @@
+use crate::automation::Automation;
 use crate::config::Config;
+use crate::scheduler::{Action, Status};
 use crate::types::{
     AppState, CpuInfo, CpuTopologyKind, MonitorCommand, PlanProcessorSettings, PowerPlan,
     ProcessorPresetDiagnostics, ProcessorPresetRecommendation, UltimatePerformanceSetupState,
 };
 use crate::ui::design;
-use egui::{self, Align, RichText, Ui};
+use egui::{self, RichText, Ui};
 use std::sync::mpsc;
 
 const SETTINGS_COMBO_WIDTH: f32 = 230.0;
@@ -47,7 +49,7 @@ const CPU_PROFILE_LINKS: [(&str, &str); 3] = [
     ),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SettingsTab {
     Automation,
     Standard,
@@ -147,6 +149,7 @@ pub(crate) fn render(
     config: &mut Config,
     tx: &mpsc::Sender<MonitorCommand>,
     state: &AppState,
+    automation: &mut Automation,
 ) {
     let mut changed = false;
     let topology = state
@@ -165,287 +168,273 @@ pub(crate) fn render(
         let tab_id = ui.make_persistent_id("settings_tab");
         let mut selected_tab = ui
             .data_mut(|data| data.get_persisted::<SettingsTab>(tab_id))
-            .unwrap_or(SettingsTab::Standard);
+            .unwrap_or(SettingsTab::Automation);
 
-        design::tabs(ui, &mut selected_tab, &settings_tab_labels());
+        settings_tabs(ui, &mut selected_tab);
         ui.data_mut(|data| data.insert_persisted(tab_id, selected_tab));
         ui.add_space(design::spacing::SECTION_GAP);
 
         egui::ScrollArea::vertical()
+            .id_source(("settings_body", selected_tab))
             .auto_shrink([false, false])
-            .show(ui, |ui| match selected_tab {
-                SettingsTab::Automation => render_automation_section(ui, config, &mut changed),
-                SettingsTab::Standard => {
-                    let mut cpu_min_percent = config.general.standard_cpu_min_percent;
-                    let mut cpu_max_percent = config.general.standard_cpu_max_percent;
-                    let mut boost_mode = config.general.standard_boost_mode;
-                    let mut parking = config.general.standard_core_parking_min_cores_percent;
-                    let selected_guid = render_plan_tab(
-                        ui,
-                        state,
-                        PlanTab {
-                            title: "Standard",
-                            description: "Default behavior when no watched app, turbo rescue, or low-power condition is active.",
-                            plan_label: "Plan",
-                            plan_description: "Used when specialized plan rules are inactive.",
-                            combo_id: "standard_plan_combo",
-                            guid: config.general.standard_plan_guid.clone(),
-                            recommendation: config.general.standard_processor_preset(topology),
-                            kind: ProcessorPresetKind::Standard,
-                            rationale: "Efficiency prevents turbo while balanced; Responsive permits efficient boost. Both leave core parking under Windows/OEM control.",
-                        },
-                        &mut changed,
-                        |ui, changed| {
-                            settings_grid(ui, |ui| {
-                                numeric_value_cell(
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                match selected_tab {
+                    SettingsTab::Automation => {
+                        render_automation_section(ui, config, automation, &mut changed);
+                    }
+                    SettingsTab::Standard => {
+                        let mut cpu_min_percent = config.general.standard_cpu_min_percent;
+                        let mut cpu_max_percent = config.general.standard_cpu_max_percent;
+                        let mut boost_mode = config.general.standard_boost_mode;
+                        let mut parking = config.general.standard_core_parking_min_cores_percent;
+                        let selected_guid = render_plan_tab(
+                            ui,
+                            state,
+                            PlanTab {
+                                title: "Standard",
+                                description: "Default behavior when no watched app, turbo rescue, or low-power condition is active.",
+                                plan_label: "Plan",
+                                plan_description: "Used when specialized plan rules are inactive.",
+                                combo_id: "standard_plan_combo",
+                                guid: config.general.standard_plan_guid.clone(),
+                                recommendation: config.general.standard_processor_preset(topology),
+                                kind: ProcessorPresetKind::Standard,
+                                rationale: "Efficiency prevents turbo while balanced; Responsive permits efficient boost. Both leave core parking under Windows/OEM control.",
+                            },
+                            &mut changed,
+                            |_, _| {},
+                            |ui, guid, settings, recommendation, changed| {
+                                processor_preset_controls(
                                     ui,
-                                    "Poll Interval",
-                                    "Global monitor cadence for scans and rule evaluation. Hidden windows use a slower background cadence.",
-                                    &mut config.general.poll_interval_ms,
-                                    1_000..=5_000,
-                                    "ms",
+                                    tx,
+                                    guid,
+                                    settings,
+                                    recommendation,
+                                    topology,
+                                    ProcessorPresetKind::Standard,
+                                    &mut cpu_min_percent,
+                                    &mut cpu_max_percent,
+                                    &mut boost_mode,
+                                    &mut parking,
+                                    true,
                                     changed,
                                 );
-                                numeric_value_cell(
-                                    ui,
-                                    "Hold Timer",
-                                    "Delay after a boost trigger clears before relaxing from High Performance.",
-                                    &mut config.general.hold_performance_seconds,
-                                    0..=300,
-                                    "s",
-                                    changed,
-                                );
-                                ui.end_row();
-                            });
-                        },
-                        |ui, guid, settings, recommendation, changed| {
-                            processor_preset_controls(
-                                ui,
-                                tx,
-                                guid,
-                                settings,
-                                recommendation,
-                                topology,
-                                ProcessorPresetKind::Standard,
-                                &mut cpu_min_percent,
-                                &mut cpu_max_percent,
-                                &mut boost_mode,
-                                &mut parking,
-                                true,
-                                changed,
-                            );
-                        },
-                    );
-                    if selected_guid != config.general.standard_plan_guid {
-                        config.general.standard_plan_guid = selected_guid;
-                        changed = true;
+                            },
+                        );
+                        if selected_guid != config.general.standard_plan_guid {
+                            config.general.standard_plan_guid = selected_guid;
+                            changed = true;
+                        }
+                        if cpu_min_percent != config.general.standard_cpu_min_percent {
+                            config.general.standard_cpu_min_percent = cpu_min_percent;
+                            changed = true;
+                        }
+                        if cpu_max_percent != config.general.standard_cpu_max_percent {
+                            config.general.standard_cpu_max_percent = cpu_max_percent;
+                            changed = true;
+                        }
+                        if boost_mode != config.general.standard_boost_mode {
+                            config.general.standard_boost_mode = boost_mode;
+                            changed = true;
+                        }
+                        if parking != config.general.standard_core_parking_min_cores_percent {
+                            config.general.standard_core_parking_min_cores_percent = parking;
+                            changed = true;
+                        }
                     }
-                    if cpu_min_percent != config.general.standard_cpu_min_percent {
-                        config.general.standard_cpu_min_percent = cpu_min_percent;
-                        changed = true;
-                    }
-                    if cpu_max_percent != config.general.standard_cpu_max_percent {
-                        config.general.standard_cpu_max_percent = cpu_max_percent;
-                        changed = true;
-                    }
-                    if boost_mode != config.general.standard_boost_mode {
-                        config.general.standard_boost_mode = boost_mode;
-                        changed = true;
-                    }
-                    if parking != config.general.standard_core_parking_min_cores_percent {
-                        config.general.standard_core_parking_min_cores_percent = parking;
-                        changed = true;
-                    }
-                }
-                SettingsTab::Performance => {
-                    let mut promote_on_battery = config.general.promote_on_battery;
-                    let mut turbo_rescue_enabled = config.general.turbo_rescue_enabled;
-                    let mut turbo_rescue_cpu_threshold_percent =
-                        config.general.turbo_rescue_cpu_threshold_percent;
-                    let mut turbo_rescue_window_seconds =
-                        config.general.turbo_rescue_window_seconds;
-                    let mut performance_cpu_min_percent =
-                        config.general.performance_cpu_min_percent;
-                    let mut performance_cpu_max_percent =
-                        config.general.performance_cpu_max_percent;
-                    let mut performance_boost_mode = config.general.performance_boost_mode;
-                    let mut performance_core_parking_min_cores_percent =
-                        config.general.performance_core_parking_min_cores_percent;
-                    let selected_guid = render_performance_plan_tab(
-                        ui,
-                        state,
-                        tx,
-                        config.general.performance_plan_guid.clone(),
-                        config.general.high_performance_recommendation(topology),
-                        topology,
-                        &mut performance_cpu_min_percent,
-                        &mut performance_cpu_max_percent,
-                        &mut performance_boost_mode,
-                        &mut performance_core_parking_min_cores_percent,
-                        &mut changed,
-                        |ui, changed| {
-                            settings_grid(ui, |ui| {
+                    SettingsTab::Performance => {
+                        let mut promote_on_battery = config.general.promote_on_battery;
+                        let mut turbo_rescue_enabled = config.general.turbo_rescue_enabled;
+                        let mut turbo_rescue_cpu_threshold_percent =
+                            config.general.turbo_rescue_cpu_threshold_percent;
+                        let mut turbo_rescue_window_seconds =
+                            config.general.turbo_rescue_window_seconds;
+                        let mut performance_cpu_min_percent =
+                            config.general.performance_cpu_min_percent;
+                        let mut performance_cpu_max_percent =
+                            config.general.performance_cpu_max_percent;
+                        let mut performance_boost_mode = config.general.performance_boost_mode;
+                        let mut performance_core_parking_min_cores_percent =
+                            config.general.performance_core_parking_min_cores_percent;
+                        let selected_guid = render_performance_plan_tab(
+                            ui,
+                            state,
+                            tx,
+                            config.general.performance_plan_guid.clone(),
+                            config.general.high_performance_recommendation(topology),
+                            topology,
+                            &mut performance_cpu_min_percent,
+                            &mut performance_cpu_max_percent,
+                            &mut performance_boost_mode,
+                            &mut performance_core_parking_min_cores_percent,
+                            &mut changed,
+                            |ui, changed| {
+                                design::subsection_heading(ui, "Triggers");
+                                ui.add_space(6.0);
                                 toggle_cell(
                                     ui,
-                                    "Allow HP on Battery",
-                                    "Battery power will not suppress the high-performance plan.",
+                                    "Allow High Performance on Battery",
+                                    "Battery power will not suppress the High Performance plan.",
                                     &mut promote_on_battery,
                                     changed,
                                 );
-                                empty_cell(ui);
-                                ui.end_row();
-                            });
-                            ui.add_space(design::spacing::SECTION_GAP);
-                            turbo_rescue_controls(
-                                ui,
-                                &mut turbo_rescue_enabled,
-                                &mut turbo_rescue_cpu_threshold_percent,
-                                &mut turbo_rescue_window_seconds,
-                                changed,
-                            );
-                        },
-                    );
-                    if selected_guid != config.general.performance_plan_guid {
-                        config.general.performance_plan_guid = selected_guid;
-                        changed = true;
+                                ui.add_space(design::spacing::ROW_GAP);
+                                turbo_rescue_controls(
+                                    ui,
+                                    &mut turbo_rescue_enabled,
+                                    &mut turbo_rescue_cpu_threshold_percent,
+                                    &mut turbo_rescue_window_seconds,
+                                    changed,
+                                );
+                            },
+                        );
+                        if selected_guid != config.general.performance_plan_guid {
+                            config.general.performance_plan_guid = selected_guid;
+                            changed = true;
+                        }
+                        if promote_on_battery != config.general.promote_on_battery {
+                            config.general.promote_on_battery = promote_on_battery;
+                            changed = true;
+                        }
+                        if performance_cpu_min_percent != config.general.performance_cpu_min_percent {
+                            config.general.performance_cpu_min_percent = performance_cpu_min_percent;
+                            changed = true;
+                        }
+                        if performance_cpu_max_percent != config.general.performance_cpu_max_percent {
+                            config.general.performance_cpu_max_percent = performance_cpu_max_percent;
+                            changed = true;
+                        }
+                        if performance_boost_mode != config.general.performance_boost_mode {
+                            config.general.performance_boost_mode = performance_boost_mode;
+                            changed = true;
+                        }
+                        if performance_core_parking_min_cores_percent
+                            != config.general.performance_core_parking_min_cores_percent
+                        {
+                            config.general.performance_core_parking_min_cores_percent =
+                                performance_core_parking_min_cores_percent;
+                            changed = true;
+                        }
+                        if turbo_rescue_enabled != config.general.turbo_rescue_enabled {
+                            config.general.turbo_rescue_enabled = turbo_rescue_enabled;
+                            changed = true;
+                        }
+                        if turbo_rescue_cpu_threshold_percent
+                            != config.general.turbo_rescue_cpu_threshold_percent
+                        {
+                            config.general.turbo_rescue_cpu_threshold_percent =
+                                turbo_rescue_cpu_threshold_percent;
+                            changed = true;
+                        }
+                        if turbo_rescue_window_seconds != config.general.turbo_rescue_window_seconds {
+                            config.general.turbo_rescue_window_seconds = turbo_rescue_window_seconds;
+                            changed = true;
+                        }
                     }
-                    if promote_on_battery != config.general.promote_on_battery {
-                        config.general.promote_on_battery = promote_on_battery;
-                        changed = true;
+                    SettingsTab::LowPower => {
+                        let mut cpu_min_percent = config.general.low_power_cpu_min_percent;
+                        let mut cpu_max_percent = config.general.low_power_cpu_max_percent;
+                        let mut boost_mode = config.general.low_power_boost_mode;
+                        let mut parking = config.general.low_power_core_parking_min_cores_percent;
+                        let selected_guid = render_plan_tab(
+                            ui,
+                            state,
+                            PlanTab {
+                                title: "Low Power",
+                                description: "Idle-state behavior and CPU average conditions required before low power is allowed.",
+                                plan_label: "Plan",
+                                plan_description: "Used when the machine is idle and CPU activity stays low.",
+                                combo_id: "low_power_plan_combo",
+                                guid: config.general.low_power_plan_guid.clone(),
+                                recommendation: config.general.low_power_processor_preset(topology),
+                                kind: ProcessorPresetKind::LowPower,
+                                rationale: "The Maximum efficiency preset disables boost, caps processor state, and allows Windows to park idle cores aggressively.",
+                            },
+                            &mut changed,
+                            |ui, changed| {
+                                design::subsection_heading(ui, "Triggers");
+                                ui.add_space(6.0);
+                                settings_grid(ui, |ui, wide| {
+                                    let mut cpu_threshold =
+                                        config.general.cpu_average_threshold_percent as u64;
+                                    numeric_value_cell(
+                                        ui,
+                                        "CPU Avg Threshold",
+                                        "Average CPU usage gate used by low power and turbo rescue.",
+                                        &mut cpu_threshold,
+                                        1..=100,
+                                        "%",
+                                        changed,
+                                    );
+                                    config.general.cpu_average_threshold_percent =
+                                        cpu_threshold as u8;
+                                    if !wide {
+                                        ui.end_row();
+                                    }
+                                    numeric_value_cell(
+                                        ui,
+                                        "CPU Avg Window",
+                                        "Rolling window used for shared CPU average decisions.",
+                                        &mut config.general.cpu_average_window_seconds,
+                                        5..=600,
+                                        "s",
+                                        changed,
+                                    );
+                                    ui.end_row();
+                                    numeric_value_cell(
+                                        ui,
+                                        "Idle Wait",
+                                        "How long the user must be inactive before low power is allowed.",
+                                        &mut config.general.idle_wait_seconds,
+                                        60..=14_400,
+                                        "s",
+                                        changed,
+                                    );
+                                    ui.end_row();
+                                });
+                            },
+                            |ui, guid, settings, recommendation, changed| {
+                                processor_preset_controls(
+                                    ui,
+                                    tx,
+                                    guid,
+                                    settings,
+                                    recommendation,
+                                    topology,
+                                    ProcessorPresetKind::LowPower,
+                                    &mut cpu_min_percent,
+                                    &mut cpu_max_percent,
+                                    &mut boost_mode,
+                                    &mut parking,
+                                    true,
+                                    changed,
+                                );
+                            },
+                        );
+                        if selected_guid != config.general.low_power_plan_guid {
+                            config.general.low_power_plan_guid = selected_guid;
+                            changed = true;
+                        }
+                        if cpu_min_percent != config.general.low_power_cpu_min_percent {
+                            config.general.low_power_cpu_min_percent = cpu_min_percent;
+                            changed = true;
+                        }
+                        if cpu_max_percent != config.general.low_power_cpu_max_percent {
+                            config.general.low_power_cpu_max_percent = cpu_max_percent;
+                            changed = true;
+                        }
+                        if boost_mode != config.general.low_power_boost_mode {
+                            config.general.low_power_boost_mode = boost_mode;
+                            changed = true;
+                        }
+                        if parking != config.general.low_power_core_parking_min_cores_percent {
+                            config.general.low_power_core_parking_min_cores_percent = parking;
+                            changed = true;
+                        }
                     }
-                    if performance_cpu_min_percent != config.general.performance_cpu_min_percent {
-                        config.general.performance_cpu_min_percent = performance_cpu_min_percent;
-                        changed = true;
-                    }
-                    if performance_cpu_max_percent != config.general.performance_cpu_max_percent {
-                        config.general.performance_cpu_max_percent = performance_cpu_max_percent;
-                        changed = true;
-                    }
-                    if performance_boost_mode != config.general.performance_boost_mode {
-                        config.general.performance_boost_mode = performance_boost_mode;
-                        changed = true;
-                    }
-                    if performance_core_parking_min_cores_percent
-                        != config.general.performance_core_parking_min_cores_percent
-                    {
-                        config.general.performance_core_parking_min_cores_percent =
-                            performance_core_parking_min_cores_percent;
-                        changed = true;
-                    }
-                    if turbo_rescue_enabled != config.general.turbo_rescue_enabled {
-                        config.general.turbo_rescue_enabled = turbo_rescue_enabled;
-                        changed = true;
-                    }
-                    if turbo_rescue_cpu_threshold_percent
-                        != config.general.turbo_rescue_cpu_threshold_percent
-                    {
-                        config.general.turbo_rescue_cpu_threshold_percent =
-                            turbo_rescue_cpu_threshold_percent;
-                        changed = true;
-                    }
-                    if turbo_rescue_window_seconds != config.general.turbo_rescue_window_seconds {
-                        config.general.turbo_rescue_window_seconds = turbo_rescue_window_seconds;
-                        changed = true;
-                    }
+                    SettingsTab::Energy => render_energy_section(ui, config, &mut changed),
                 }
-                SettingsTab::LowPower => {
-                    let mut cpu_min_percent = config.general.low_power_cpu_min_percent;
-                    let mut cpu_max_percent = config.general.low_power_cpu_max_percent;
-                    let mut boost_mode = config.general.low_power_boost_mode;
-                    let mut parking = config.general.low_power_core_parking_min_cores_percent;
-                    let selected_guid = render_plan_tab(
-                        ui,
-                        state,
-                        PlanTab {
-                            title: "Low Power",
-                            description: "Idle-state behavior and CPU average conditions required before low power is allowed.",
-                            plan_label: "Plan",
-                            plan_description: "Used when the machine is idle and CPU activity stays low.",
-                            combo_id: "low_power_plan_combo",
-                            guid: config.general.low_power_plan_guid.clone(),
-                            recommendation: config.general.low_power_processor_preset(topology),
-                            kind: ProcessorPresetKind::LowPower,
-                            rationale: "The Maximum efficiency preset disables boost, caps processor state, and allows Windows to park idle cores aggressively.",
-                        },
-                        &mut changed,
-                        |ui, changed| {
-                            settings_grid(ui, |ui| {
-                                let mut cpu_threshold =
-                                    config.general.cpu_average_threshold_percent as u64;
-                                numeric_value_cell(
-                                    ui,
-                                    "CPU Avg Threshold",
-                                    "Average CPU usage gate used by low power and turbo rescue.",
-                                    &mut cpu_threshold,
-                                    1..=100,
-                                    "%",
-                                    changed,
-                                );
-                                config.general.cpu_average_threshold_percent = cpu_threshold as u8;
-                                numeric_value_cell(
-                                    ui,
-                                    "CPU Avg Window",
-                                    "Rolling window used for shared CPU average decisions.",
-                                    &mut config.general.cpu_average_window_seconds,
-                                    5..=600,
-                                    "s",
-                                    changed,
-                                );
-                                ui.end_row();
-
-                                numeric_value_cell(
-                                    ui,
-                                    "Idle Wait",
-                                    "How long the user must be inactive before low power is allowed.",
-                                    &mut config.general.idle_wait_seconds,
-                                    60..=14_400,
-                                    "s",
-                                    changed,
-                                );
-                                empty_cell(ui);
-                                ui.end_row();
-                            });
-                        },
-                        |ui, guid, settings, recommendation, changed| {
-                            processor_preset_controls(
-                                ui,
-                                tx,
-                                guid,
-                                settings,
-                                recommendation,
-                                topology,
-                                ProcessorPresetKind::LowPower,
-                                &mut cpu_min_percent,
-                                &mut cpu_max_percent,
-                                &mut boost_mode,
-                                &mut parking,
-                                true,
-                                changed,
-                            );
-                        },
-                    );
-                    if selected_guid != config.general.low_power_plan_guid {
-                        config.general.low_power_plan_guid = selected_guid;
-                        changed = true;
-                    }
-                    if cpu_min_percent != config.general.low_power_cpu_min_percent {
-                        config.general.low_power_cpu_min_percent = cpu_min_percent;
-                        changed = true;
-                    }
-                    if cpu_max_percent != config.general.low_power_cpu_max_percent {
-                        config.general.low_power_cpu_max_percent = cpu_max_percent;
-                        changed = true;
-                    }
-                    if boost_mode != config.general.low_power_boost_mode {
-                        config.general.low_power_boost_mode = boost_mode;
-                        changed = true;
-                    }
-                    if parking != config.general.low_power_core_parking_min_cores_percent {
-                        config.general.low_power_core_parking_min_cores_percent = parking;
-                        changed = true;
-                    }
-                }
-                SettingsTab::Energy => render_energy_section(ui, config, &mut changed),
             });
     });
 
@@ -453,6 +442,54 @@ pub(crate) fn render(
         let _ = crate::config::save(config);
         let _ = tx.send(MonitorCommand::UpdateConfig(config.clone()));
     }
+}
+
+fn settings_tabs(ui: &mut Ui, selected: &mut SettingsTab) {
+    let tabs = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.set_min_width(ui.available_width());
+        for (tab, label) in settings_tab_labels() {
+            let active = *selected == tab;
+            let text = if active {
+                RichText::new(label).strong()
+            } else {
+                RichText::new(label)
+            };
+            let response = ui.add(
+                egui::Button::new(text)
+                    .fill(egui::Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::NONE),
+            );
+            let visuals = ui.visuals();
+            if active {
+                ui.painter().line_segment(
+                    [response.rect.left_bottom(), response.rect.right_bottom()],
+                    egui::Stroke::new(2.0_f32, visuals.selection.stroke.color),
+                );
+            } else if response.hovered() {
+                ui.painter().line_segment(
+                    [response.rect.left_bottom(), response.rect.right_bottom()],
+                    visuals.widgets.hovered.bg_stroke,
+                );
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    response.rect.shrink(1.0),
+                    design::radius::CONTROL,
+                    visuals.widgets.active.bg_stroke,
+                );
+            }
+            if response.clicked() {
+                *selected = tab;
+            }
+        }
+    });
+    let bottom = tabs.response.rect.bottom() + 2.0;
+    ui.painter().hline(
+        tabs.response.rect.x_range(),
+        bottom,
+        ui.visuals().noninteractive().bg_stroke,
+    );
 }
 
 fn settings_tab_labels() -> [(SettingsTab, &'static str); 5] {
@@ -492,22 +529,20 @@ fn render_plan_tab(
     ),
 ) -> String {
     design::section(ui, plan.title, plan.description, |ui| {
-        settings_grid(ui, |ui| {
-            plan_combo_cell(
-                ui,
-                plan.plan_label,
-                plan.plan_description,
-                &state.available_plans,
-                &mut plan.guid,
-                changed,
-                plan.combo_id,
-            );
-            empty_cell(ui);
-            ui.end_row();
-        });
+        plan_combo_cell(
+            ui,
+            plan.plan_label,
+            plan.plan_description,
+            &state.available_plans,
+            &mut plan.guid,
+            changed,
+            plan.combo_id,
+        );
 
-        ui.add_space(design::spacing::SECTION_GAP);
-        add_behavior(ui, changed);
+        if plan.kind != ProcessorPresetKind::Standard {
+            ui.add_space(design::spacing::SECTION_GAP);
+            add_behavior(ui, changed);
+        }
         ui.add_space(design::spacing::SECTION_GAP);
         design::subsection_heading(ui, "Processor Limits");
         ui.add_space(6.0);
@@ -547,19 +582,15 @@ fn render_performance_plan_tab(
         "High Performance",
         "Boosted behavior used for watched apps and sustained turbo rescue.",
         |ui| {
-            settings_grid(ui, |ui| {
-                plan_combo_cell(
-                    ui,
-                    "Plan",
-                    "Used when a watched app or turbo rescue is active.",
-                    &state.available_plans,
-                    &mut guid,
-                    changed,
-                    "performance_plan_combo",
-                );
-                empty_cell(ui);
-                ui.end_row();
-            });
+            plan_combo_cell(
+                ui,
+                "Plan",
+                "Used when a watched app or turbo rescue is active.",
+                &state.available_plans,
+                &mut guid,
+                changed,
+                "performance_plan_combo",
+            );
 
             ultimate_performance_setup_controls(ui, tx, state, recommendation);
             ui.add_space(design::spacing::SECTION_GAP);
@@ -725,7 +756,7 @@ fn processor_preset_controls(
     changed: &mut bool,
 ) {
     let diagnostic = ProcessorPresetDiagnostics::for_settings(settings.as_ref(), recommendation);
-    settings_grid(ui, |ui| {
+    settings_grid(ui, |ui, wide| {
         preset_recommendation_controls(
             ui,
             recommendation,
@@ -735,12 +766,52 @@ fn processor_preset_controls(
             max_percent,
             boost_mode,
             core_parking_min_cores_percent,
-            allow_oem_managed_parking,
             changed,
         );
+        if !wide {
+            ui.end_row();
+        }
         preset_current_configuration(ui, tx, guid, settings, recommendation, diagnostic, topology);
         ui.end_row();
     });
+    ui.add_space(design::spacing::ROW_GAP);
+    egui::CollapsingHeader::new("Advanced overrides")
+        .id_source(("processor_preset_advanced", preset_kind as u8))
+        .show(ui, |ui| {
+            let mut min = *min_percent as u64;
+            numeric_value_cell(
+                ui,
+                "Min Processor State",
+                "Minimum processor state for plugged-in and battery power.",
+                &mut min,
+                0..=100,
+                "%",
+                changed,
+            );
+            ui.add_space(design::spacing::ROW_GAP);
+            let mut max = *max_percent as u64;
+            numeric_value_cell(
+                ui,
+                "Max Processor State",
+                "Maximum processor state for plugged-in and battery power.",
+                &mut max,
+                0..=100,
+                "%",
+                changed,
+            );
+            *min_percent = min.min(max) as u8;
+            *max_percent = max.max(min) as u8;
+
+            ui.add_space(design::spacing::ROW_GAP);
+            boost_mode_cell(ui, boost_mode, changed);
+            ui.add_space(design::spacing::ROW_GAP);
+            parking_override_cell(
+                ui,
+                core_parking_min_cores_percent,
+                allow_oem_managed_parking,
+                changed,
+            );
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -753,7 +824,6 @@ fn preset_recommendation_controls(
     max_percent: &mut u8,
     boost_mode: &mut u8,
     core_parking_min_cores_percent: &mut Option<u8>,
-    allow_oem_managed_parking: bool,
     changed: &mut bool,
 ) {
     ui.vertical(|ui| {
@@ -804,45 +874,6 @@ fn preset_recommendation_controls(
                 *changed = true;
             }
         }
-
-        ui.add_space(design::spacing::ROW_GAP);
-        egui::CollapsingHeader::new("Advanced overrides")
-            .id_source("processor_preset_advanced")
-            .show(ui, |ui| {
-                let mut min = *min_percent as u64;
-                numeric_value_cell(
-                    ui,
-                    "Min Processor State",
-                    "Minimum processor state for plugged-in and battery power.",
-                    &mut min,
-                    0..=100,
-                    "%",
-                    changed,
-                );
-                ui.add_space(design::spacing::ROW_GAP);
-                let mut max = *max_percent as u64;
-                numeric_value_cell(
-                    ui,
-                    "Max Processor State",
-                    "Maximum processor state for plugged-in and battery power.",
-                    &mut max,
-                    0..=100,
-                    "%",
-                    changed,
-                );
-                *min_percent = min.min(max) as u8;
-                *max_percent = max.max(min) as u8;
-
-                ui.add_space(design::spacing::ROW_GAP);
-                boost_mode_cell(ui, boost_mode, changed);
-                ui.add_space(design::spacing::ROW_GAP);
-                parking_override_cell(
-                    ui,
-                    core_parking_min_cores_percent,
-                    allow_oem_managed_parking,
-                    changed,
-                );
-            });
     });
 }
 
@@ -858,6 +889,7 @@ fn boost_mode_cell(ui: &mut Ui, boost_mode: &mut u8, changed: &mut bool) {
         egui::ComboBox::from_id_source("processor_boost_mode_combo")
             .selected_text(boost_mode_name(*boost_mode))
             .width(control_width)
+            .wrap()
             .show_ui(ui, |ui| {
                 for (value, label) in BOOST_MODE_OPTIONS {
                     if ui.selectable_value(boost_mode, value, label).changed() {
@@ -892,8 +924,10 @@ fn parking_override_cell(
         }
         if let Some(value) = parking {
             let mut numeric = u64::from(*value);
+            let width = ui.available_width().min(SETTINGS_VALUE_WIDTH);
             if ui
-                .add(
+                .add_sized(
+                    [width, design::spacing::CONTROL_HEIGHT],
                     egui::DragValue::new(&mut numeric)
                         .range(0..=100)
                         .suffix(" %"),
@@ -917,7 +951,7 @@ fn preset_current_configuration(
     topology: CpuTopologyKind,
 ) {
     ui.vertical(|ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Current Configuration")
                     .size(design::type_size::LABEL)
@@ -946,9 +980,11 @@ fn preset_current_configuration(
         );
         ui.add_space(6.0);
         if let Some(settings) = settings {
+            let column_width = ((ui.available_width() - 28.0) / 3.0).max(1.0);
             egui::Grid::new(ui.next_auto_id())
                 .num_columns(3)
                 .spacing([14.0, 6.0])
+                .max_col_width(column_width)
                 .show(ui, |ui| {
                     ui.label("");
                     ui.label(
@@ -1050,37 +1086,38 @@ fn turbo_rescue_controls(
             "Promotes to High Performance when CPU speed stays above base clock.",
         );
         ui.add_space(6.0);
-        settings_grid(ui, |ui| {
+        settings_grid(ui, |ui, wide| {
             toggle_cell(
                 ui,
                 "Enabled",
-                "Allow sustained above-base CPU speed to promote High Performance.",
+                "Allow above-base CPU speed to promote High Performance.",
                 enabled,
                 changed,
             );
-            ui.vertical(|ui| {
-                let mut threshold = *threshold_percent as u64;
-                numeric_value_cell(
-                    ui,
-                    "CPU Avg Threshold",
-                    "Minimum rolling CPU average needed before Turbo Rescue can trigger.",
-                    &mut threshold,
-                    1..=100,
-                    "%",
-                    changed,
-                );
-                *threshold_percent = threshold as u8;
-                ui.add_space(design::spacing::ROW_GAP);
-                numeric_value_cell(
-                    ui,
-                    "Sustain Window",
-                    "How long CPU speed must remain above base before switching plans.",
-                    window_seconds,
-                    3..=120,
-                    "s",
-                    changed,
-                );
-            });
+            if !wide {
+                ui.end_row();
+            }
+            let mut threshold = *threshold_percent as u64;
+            numeric_value_cell(
+                ui,
+                "CPU Avg Threshold",
+                "Minimum rolling CPU average needed for Turbo Rescue.",
+                &mut threshold,
+                1..=100,
+                "%",
+                changed,
+            );
+            *threshold_percent = threshold as u8;
+            ui.end_row();
+            numeric_value_cell(
+                ui,
+                "Sustain Window",
+                "Time CPU speed must stay above base before switching.",
+                window_seconds,
+                3..=120,
+                "s",
+                changed,
+            );
             ui.end_row();
         });
     });
@@ -1090,82 +1127,116 @@ fn format_limit(value: Option<u32>) -> String {
     value.map_or_else(|| "n/a".to_string(), |value| format!("{value}%"))
 }
 
-fn render_automation_section(ui: &mut Ui, config: &mut Config, changed: &mut bool) {
-    let elevated = config.autostart.is_elevated;
-    let registered = config.autostart.registered;
-    design::section_with_header_action(
+fn render_automation_section(
+    ui: &mut Ui,
+    config: &mut Config,
+    automation: &mut Automation,
+    changed: &mut bool,
+) {
+    design::section(
         ui,
-        "Startup Automation",
-        "One-time setup for launching PowerPlanner automatically at login.",
+        "Startup",
+        "Use Windows Task Scheduler to start PowerPlanner when you sign in.",
         |ui| {
-            let kind = if registered {
-                design::StatusKind::Success
-            } else if elevated {
-                design::StatusKind::Muted
-            } else {
-                design::StatusKind::Warning
+            let (status, tone) = match (&automation.status, automation.pending, &automation.error) {
+                (_, true, _) => ("Working…", design::StatusKind::Muted),
+                (_, false, Some(_)) => ("Task Scheduler error", design::StatusKind::Warning),
+                (Some(Status::Ready), false, None) => ("Registered", design::StatusKind::Success),
+                (Some(Status::NeedsRepair(_)), false, None) => {
+                    ("Needs repair", design::StatusKind::Warning)
+                }
+                (Some(Status::Missing), false, None) => {
+                    ("Not registered", design::StatusKind::Muted)
+                }
+                (None, false, None) => ("Not checked", design::StatusKind::Muted),
             };
-            design::status_badge(ui, design::registered_status_text(registered), kind);
-        },
-        |ui| {
-            ui.horizontal(|ui| {
+            design::status_badge(ui, status, tone);
+            if let Some(error) = &automation.error {
+                ui.label(RichText::new(error).color(ui.visuals().error_fg_color));
+            }
+            if let Some(Status::NeedsRepair(reason)) = &automation.status {
                 ui.label(
-                    RichText::new("Task Scheduler registration")
-                        .size(design::type_size::LABEL)
-                        .strong(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if config.autostart.registered {
-                        let remove_label = if elevated { "Remove" } else { "Remove (UAC)" };
-                        if ui
-                            .add_sized([140.0, 30.0], egui::Button::new(remove_label))
-                            .clicked()
-                        {
-                            match crate::scheduler::unregister() {
-                                Ok(()) => {
-                                    config.autostart.registered = false;
-                                    *changed = true;
-                                }
-                                Err(e) => log::error!("Unregister failed: {e}"),
-                            }
-                        }
-                    } else {
-                        let register_label = if elevated {
-                            "Register at login"
-                        } else {
-                            "Register at login (UAC)"
-                        };
-                        if ui
-                            .add_sized([160.0, 30.0], egui::Button::new(register_label))
-                            .clicked()
-                        {
-                            match crate::scheduler::register() {
-                                Ok(()) => {
-                                    config.autostart.registered = true;
-                                    *changed = true;
-                                }
-                                Err(e) => log::error!("Register failed: {e}"),
-                            }
-                        }
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Launches through Windows Task Scheduler.")
-                    .weak()
-                    .size(design::type_size::HELP),
-            );
-
-            if !elevated {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Not running as admin. Windows will show a UAC prompt.")
-                        .color(design::color::WARNING)
+                    RichText::new(reason)
+                        .color(design::muted_text(ui.visuals()))
                         .size(design::type_size::HELP),
                 );
             }
+            ui.add_space(design::spacing::ROW_GAP);
+            let mut action = None;
+            ui.add_enabled_ui(!automation.pending, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let enable_label = match &automation.status {
+                        Some(Status::Missing) => Some("Register"),
+                        Some(Status::NeedsRepair(_)) => Some("Repair"),
+                        _ => None,
+                    };
+                    if let Some(label) = enable_label {
+                        if design::command_button(ui, label).clicked() {
+                            action = Some(Action::Enable);
+                        }
+                    }
+                    if matches!(
+                        automation.status,
+                        Some(Status::Ready | Status::NeedsRepair(_))
+                    ) && design::command_button(ui, "Remove").clicked()
+                    {
+                        action = Some(Action::Remove);
+                    }
+                    if design::command_button(ui, "Refresh").clicked() {
+                        action = Some(Action::Check);
+                    }
+                });
+            });
+            if let Some(action) = action {
+                automation.start(action, ui.ctx());
+            }
+        },
+    );
+
+    ui.add_space(design::spacing::SECTION_GAP);
+    design::section(
+        ui,
+        "Failure Recovery",
+        "Scheduled monitoring retries an unexpected exit up to three times, one minute apart. It does not retry an intentional exit or a manual launch.",
+        |ui| {
+            design::setting_label(
+                ui,
+                "Last recovery",
+                automation.last_recovery.as_deref().unwrap_or("No recovery recorded."),
+            );
+        },
+    );
+
+    ui.add_space(design::spacing::SECTION_GAP);
+    design::section(
+        ui,
+        "Monitoring Timing",
+        "These settings apply across power plans.",
+        |ui| {
+            settings_grid(ui, |ui, wide| {
+                numeric_value_cell(
+                    ui,
+                    "Poll Interval",
+                    "Monitor cadence for scans and rules. Hidden windows poll less often.",
+                    &mut config.general.poll_interval_ms,
+                    1_000..=5_000,
+                    "ms",
+                    changed,
+                );
+                if !wide {
+                    ui.end_row();
+                }
+                numeric_value_cell(
+                    ui,
+                    "High Performance Hold",
+                    "Time to stay in High Performance after a boost trigger clears.",
+                    &mut config.general.hold_performance_seconds,
+                    0..=300,
+                    "s",
+                    changed,
+                );
+                ui.end_row();
+            });
         },
     );
 }
@@ -1176,16 +1247,7 @@ fn render_energy_section(ui: &mut Ui, config: &mut Config, changed: &mut bool) {
         "Energy Estimates",
         "Configure estimated CPU power and estimated cost calculations.",
         |ui| {
-            render_energy_reference_links(ui);
-            ui.add_space(design::spacing::SECTION_GAP);
-            settings_grid(ui, |ui| {
-                toggle_cell(
-                    ui,
-                    "Estimated CPU Power",
-                    "Show modeled CPU watts, cost, and savings on the dashboard.",
-                    &mut config.general.energy_estimates_enabled,
-                    changed,
-                );
+            settings_grid(ui, |ui, wide| {
                 float_value_cell(
                     ui,
                     "Electricity Rate",
@@ -1198,8 +1260,9 @@ fn render_energy_section(ui: &mut Ui, config: &mut Config, changed: &mut bool) {
                     },
                     changed,
                 );
-                ui.end_row();
-
+                if !wide {
+                    ui.end_row();
+                }
                 text_value_cell(
                     ui,
                     "Rate Source",
@@ -1207,6 +1270,18 @@ fn render_energy_section(ui: &mut Ui, config: &mut Config, changed: &mut bool) {
                     &mut config.general.energy_rate_source_label,
                     changed,
                 );
+                ui.end_row();
+
+                toggle_cell(
+                    ui,
+                    "Estimated CPU Power",
+                    "Show modeled CPU watts, cost, and savings on the dashboard.",
+                    &mut config.general.energy_estimates_enabled,
+                    changed,
+                );
+                if !wide {
+                    ui.end_row();
+                }
                 text_value_cell(
                     ui,
                     "CPU Profile Source",
@@ -1220,7 +1295,7 @@ fn render_energy_section(ui: &mut Ui, config: &mut Config, changed: &mut bool) {
             ui.add_space(design::spacing::SECTION_GAP);
             design::subsection_heading(ui, "CPU Watt Profile");
             ui.add_space(6.0);
-            settings_grid(ui, |ui| {
+            settings_grid(ui, |ui, wide| {
                 float_value_cell(
                     ui,
                     "Idle Watts",
@@ -1233,6 +1308,9 @@ fn render_energy_section(ui: &mut Ui, config: &mut Config, changed: &mut bool) {
                     },
                     changed,
                 );
+                if !wide {
+                    ui.end_row();
+                }
                 float_value_cell(
                     ui,
                     "Base Watts",
@@ -1259,7 +1337,6 @@ fn render_energy_section(ui: &mut Ui, config: &mut Config, changed: &mut bool) {
                     },
                     changed,
                 );
-                empty_cell(ui);
                 ui.end_row();
             });
 
@@ -1271,6 +1348,9 @@ fn render_energy_section(ui: &mut Ui, config: &mut Config, changed: &mut bool) {
                 config.general.cpu_turbo_watts = config.general.cpu_base_watts;
                 *changed = true;
             }
+
+            ui.add_space(design::spacing::SECTION_GAP);
+            render_energy_reference_links(ui);
         },
     );
 }
@@ -1304,13 +1384,18 @@ fn render_energy_reference_links(ui: &mut Ui) {
     );
 }
 
-fn settings_grid(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
-    let column_width = ((ui.available_width() - 18.0) / 2.0).max(120.0);
-    egui::Grid::new(ui.next_auto_id())
-        .num_columns(2)
-        .spacing([18.0, design::spacing::ROW_GAP])
+fn settings_grid(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui, bool)) {
+    let gap = 18.0;
+    let width = ui.available_width();
+    let wide = width >= 560.0;
+    let columns = if wide { 2 } else { 1 };
+    let column_width = if wide { (width - gap) / 2.0 } else { width };
+    egui::Grid::new(ui.next_auto_id().with(columns))
+        .num_columns(columns)
+        .spacing([gap, design::spacing::ROW_GAP])
         .min_col_width(column_width)
-        .show(ui, add_contents);
+        .max_col_width(column_width)
+        .show(ui, |ui| add_contents(ui, wide));
 }
 
 fn plan_combo_cell(
@@ -1330,25 +1415,31 @@ fn plan_combo_cell(
     ui.vertical(|ui| {
         design::setting_label(ui, label, description);
         ui.add_space(6.0);
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = 32.0;
-            let control_width = ui.available_width().min(SETTINGS_COMBO_WIDTH);
-            egui::ComboBox::from_id_source(combo_id)
-                .selected_text(current)
-                .width(control_width)
-                .show_ui(ui, |ui| {
-                    for plan in available_plans {
-                        if ui
-                            .selectable_label(*selected_guid == plan.guid, &plan.name)
-                            .clicked()
-                        {
-                            selected_guid.clone_from(&plan.guid);
-                            *changed = true;
-                        }
+        let control_width = ui.available_width().min(SETTINGS_COMBO_WIDTH);
+        egui::ComboBox::from_id_source(combo_id)
+            .selected_text(current)
+            .width(control_width)
+            .wrap()
+            .show_ui(ui, |ui| {
+                for plan in available_plans {
+                    if ui
+                        .selectable_label(*selected_guid == plan.guid, &plan.name)
+                        .clicked()
+                    {
+                        selected_guid.clone_from(&plan.guid);
+                        *changed = true;
                     }
-                });
-        });
+                }
+            });
     });
+}
+
+fn field_header(ui: &mut Ui, label: &str, description: &str) {
+    ui.vertical(|ui| {
+        ui.set_min_height(design::type_size::LABEL + 2.0 * design::type_size::HELP + 4.0);
+        design::setting_label(ui, label, description);
+    });
+    ui.add_space(6.0);
 }
 
 fn numeric_value_cell(
@@ -1361,14 +1452,16 @@ fn numeric_value_cell(
     changed: &mut bool,
 ) {
     ui.vertical(|ui| {
-        design::setting_label(ui, label, description);
-        ui.add_space(6.0);
+        field_header(ui, label, description);
         let numeric = egui::DragValue::new(value)
             .range(range)
             .suffix(format!(" {suffix}"))
             .speed(1.0);
         let control_width = ui.available_width().min(SETTINGS_VALUE_WIDTH);
-        if ui.add_sized([control_width, 30.0], numeric).changed() {
+        if ui
+            .add_sized([control_width, design::spacing::CONTROL_HEIGHT], numeric)
+            .changed()
+        {
             *changed = true;
         }
     });
@@ -1389,14 +1482,16 @@ fn float_value_cell(
     changed: &mut bool,
 ) {
     ui.vertical(|ui| {
-        design::setting_label(ui, label, description);
-        ui.add_space(6.0);
+        field_header(ui, label, description);
         let numeric = egui::DragValue::new(value)
             .range(spec.range)
             .suffix(spec.suffix)
             .speed(spec.speed);
         let control_width = ui.available_width().min(SETTINGS_VALUE_WIDTH);
-        if ui.add_sized([control_width, 30.0], numeric).changed() {
+        if ui
+            .add_sized([control_width, design::spacing::CONTROL_HEIGHT], numeric)
+            .changed()
+        {
             *changed = true;
         }
     });
@@ -1410,11 +1505,13 @@ fn text_value_cell(
     changed: &mut bool,
 ) {
     ui.vertical(|ui| {
-        design::setting_label(ui, label, description);
-        ui.add_space(6.0);
+        field_header(ui, label, description);
         let control_width = ui.available_width().min(SETTINGS_COMBO_WIDTH);
         if ui
-            .add_sized([control_width, 30.0], egui::TextEdit::singleline(value))
+            .add_sized(
+                [control_width, design::spacing::CONTROL_HEIGHT],
+                egui::TextEdit::singleline(value),
+            )
             .changed()
         {
             *changed = true;
@@ -1424,17 +1521,12 @@ fn text_value_cell(
 
 fn toggle_cell(ui: &mut Ui, label: &str, description: &str, value: &mut bool, changed: &mut bool) {
     ui.vertical(|ui| {
-        design::setting_label(ui, label, description);
-        ui.add_space(6.0);
+        field_header(ui, label, description);
         if design::enabled_badge_button(ui, *value).clicked() {
             *value = !*value;
             *changed = true;
         }
     });
-}
-
-fn empty_cell(ui: &mut Ui) {
-    ui.allocate_space(egui::vec2(1.0, 1.0));
 }
 
 #[cfg(test)]

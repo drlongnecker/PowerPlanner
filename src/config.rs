@@ -299,8 +299,6 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AutostartConfig {
     pub registered: bool,
-    #[serde(skip)]
-    pub is_elevated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,10 +350,7 @@ impl Default for Config {
                 promote_on_battery: false,
                 show_tray_balloon_on_switch: true,
             },
-            autostart: AutostartConfig {
-                registered: false,
-                is_elevated: false,
-            },
+            autostart: AutostartConfig { registered: false },
             watchlist: WatchlistConfig { processes: vec![] },
         }
     }

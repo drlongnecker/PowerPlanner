@@ -4,6 +4,7 @@ use crate::ui::design;
 use crate::ui::Nav;
 use eframe::egui;
 use egui::{Align, Layout};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, RwLock};
 use std::time::Instant;
 
@@ -30,6 +31,8 @@ pub(crate) struct PowerPlannerApp {
     show_close_confirmation: bool,
     picker: crate::ui::watched::Picker,
     reports: crate::ui::report::Reports,
+    automation: crate::automation::Automation,
+    exiting: Arc<AtomicBool>,
 }
 
 impl PowerPlannerApp {
@@ -38,6 +41,7 @@ impl PowerPlannerApp {
         cmd_tx: mpsc::Sender<MonitorCommand>,
         config: Config,
         tray: Option<crate::tray::Tray>,
+        last_recovery: Option<String>,
     ) -> Self {
         let tray_startup = if tray.is_some() {
             crate::tray::TrayStartup::finished()
@@ -66,18 +70,39 @@ impl PowerPlannerApp {
             show_close_confirmation: false,
             picker: crate::ui::watched::Picker::default(),
             reports: crate::ui::report::Reports::default(),
+            automation: {
+                let mut automation = crate::automation::Automation::default();
+                automation.last_recovery = last_recovery;
+                automation
+            },
+            exiting: Arc::default(),
         }
     }
 }
 
 impl eframe::App for PowerPlannerApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.exiting.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(registered) = self.automation.poll() {
+            if self.config.autostart.registered != registered {
+                self.config.autostart.registered = registered;
+                if let Err(err) = crate::config::save(&self.config) {
+                    log::warn!("Could not save confirmed startup status: {err:#}");
+                }
+            }
+        }
+        if self.automation.status.is_none() && self.automation.error.is_none() {
+            self.automation.start(crate::scheduler::Action::Check, ctx);
+        }
         self.apply_appearance_if_needed(ctx, frame);
         self.create_tray_if_ready(ctx);
 
         if self.tray.is_some() && !self.waker_started {
             let ctx2 = ctx.clone();
             let cmd_tx2 = self.cmd_tx.clone();
+            let exiting = Arc::clone(&self.exiting);
             let ids = self.tray.as_ref().map(|t| {
                 (
                     t.show_item_id.clone(),
@@ -89,7 +114,7 @@ impl eframe::App for PowerPlannerApp {
             });
             std::thread::Builder::new()
                 .name("tray-waker".into())
-                .spawn(move || tray_event_thread(ctx2, cmd_tx2, ids))
+                .spawn(move || tray_event_thread(ctx2, cmd_tx2, ids, exiting))
                 .ok();
             self.waker_started = true;
         }
@@ -264,7 +289,13 @@ impl eframe::App for PowerPlannerApp {
                         .render(ui, state, &self.cmd_tx, &mut self.config);
                 }
                 Nav::Settings => {
-                    crate::ui::settings::render(ui, &mut self.config, &self.cmd_tx, &state);
+                    crate::ui::settings::render(
+                        ui,
+                        &mut self.config,
+                        &self.cmd_tx,
+                        state,
+                        &mut self.automation,
+                    );
                 }
                 Nav::History => {
                     crate::ui::history::render(ui, state);
@@ -285,9 +316,8 @@ impl eframe::App for PowerPlannerApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     }
                     CloseDialogAction::Exit => {
-                        let _ = self.cmd_tx.send(MonitorCommand::Stop);
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                        std::process::exit(0);
+                        self.exiting.store(true, Ordering::Release);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
             }
@@ -302,6 +332,7 @@ impl PowerPlannerApp {
         }
 
         let Some(result) = self.tray_startup.try_build(Instant::now()) else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
             return;
         };
 
@@ -314,6 +345,7 @@ impl PowerPlannerApp {
             }
             Err(err) => {
                 log::warn!("Tray icon unavailable: {err:#}");
+                ctx.request_repaint_after(std::time::Duration::from_secs(2));
             }
         }
     }
@@ -920,6 +952,7 @@ fn tray_event_thread(
         tray_icon::menu::MenuId,
         tray_icon::menu::MenuId,
     )>,
+    exiting: Arc<AtomicBool>,
 ) {
     let tray_rx = tray_icon::TrayIconEvent::receiver();
     let menu_rx = tray_icon::menu::MenuEvent::receiver();
@@ -947,9 +980,10 @@ fn tray_event_thread(
                 } else if ev.id == *resume_id {
                     let _ = cmd_tx.send(MonitorCommand::ForcePlan(None));
                 } else if ev.id == *exit_id {
-                    let _ = cmd_tx.send(MonitorCommand::Stop);
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    std::process::exit(0);
+                    exiting.store(true, Ordering::Release);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                    return;
                 }
             }
         }

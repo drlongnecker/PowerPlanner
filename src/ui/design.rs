@@ -113,14 +113,6 @@ pub(crate) fn enabled_status_text(enabled: bool) -> &'static str {
     }
 }
 
-pub(crate) fn registered_status_text(registered: bool) -> &'static str {
-    if registered {
-        "Registered"
-    } else {
-        "Not registered"
-    }
-}
-
 pub(crate) fn section(
     ui: &mut Ui,
     title: &str,
@@ -247,14 +239,6 @@ pub(crate) fn wordmark(ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.label(RichText::new("Power").size(type_size::HEADING));
         ui.label(RichText::new("Planner").size(type_size::HEADING).strong());
-    });
-}
-
-pub(crate) fn tabs<T: Copy + PartialEq>(ui: &mut Ui, selected: &mut T, labels: &[(T, &str)]) {
-    ui.horizontal(|ui| {
-        for (value, label) in labels {
-            ui.selectable_value(selected, *value, *label);
-        }
     });
 }
 

@@ -55,8 +55,12 @@ impl TrayStartup {
             return None;
         }
 
-        self.finished = true;
-        Some(Tray::new())
+        let result = Tray::new();
+        self.finished = result.is_ok();
+        if !self.finished {
+            self.next_check = now + STARTUP_TRAY_SETTLE_DURATION;
+        }
+        Some(result)
     }
 }
 

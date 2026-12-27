@@ -176,7 +176,5 @@ mod tests {
     fn status_badge_copy_is_consistent_for_enabled_states() {
         assert_eq!(design::enabled_status_text(true), "On");
         assert_eq!(design::enabled_status_text(false), "Off");
-        assert_eq!(design::registered_status_text(true), "Registered");
-        assert_eq!(design::registered_status_text(false), "Not registered");
     }
 }
