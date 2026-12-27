@@ -362,6 +362,7 @@ impl PowerPlannerApp {
 
         let resolved_theme = resolved_theme(appearance, system_theme);
         ctx.set_visuals(visuals_for_theme(resolved_theme));
+        ctx.style_mut(design::style_controls);
         ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme_command(
             appearance,
         )));
@@ -755,7 +756,7 @@ fn show_close_confirmation_dialog(
             egui::Frame::none()
                 .fill(ui.visuals().window_fill())
                 .stroke(egui::Stroke::new(
-                    1.0,
+                    1.0_f32,
                     ui.visuals().widgets.noninteractive.bg_stroke.color,
                 ))
                 .rounding(8.0)
@@ -864,7 +865,10 @@ fn close_dialog_button(
     if default {
         button = button
             .fill(ui.visuals().selection.bg_fill)
-            .stroke(egui::Stroke::new(1.0, ui.visuals().selection.stroke.color));
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                ui.visuals().selection.stroke.color,
+            ));
     } else {
         button = button.fill(ui.visuals().widgets.inactive.bg_fill);
     }

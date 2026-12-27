@@ -20,6 +20,7 @@ pub(crate) mod spacing {
     pub(crate) const ROW_GAP: f32 = 10.0;
     pub(crate) const NAV_ROW_HEIGHT: f32 = 40.0;
     pub(crate) const NAV_ICON: f32 = 18.0;
+    pub(crate) const CONTROL_HEIGHT: f32 = 30.0;
 }
 
 pub(crate) mod radius {
@@ -43,6 +44,49 @@ pub(crate) mod color {
     pub(crate) const LIGHT_SURFACE: Color32 = Color32::from_rgb(232, 237, 243);
     pub(crate) const LIGHT_INSET: Color32 = Color32::WHITE;
     pub(crate) const LIGHT_BORDER: Color32 = Color32::from_rgb(184, 194, 208);
+}
+
+pub(crate) fn muted_text(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode {
+        Color32::from_rgb(170, 181, 196)
+    } else {
+        Color32::from_rgb(76, 89, 107)
+    }
+}
+
+pub(crate) fn style_controls(style: &mut egui::Style) {
+    style.spacing.interact_size.y = spacing::CONTROL_HEIGHT;
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    let visuals = &mut style.visuals;
+    let (focus, selection, hover) = if visuals.dark_mode {
+        (
+            color::ACCENT,
+            Color32::from_rgb(29, 77, 79),
+            Color32::from_rgb(99, 117, 136),
+        )
+    } else {
+        (
+            Color32::from_rgb(0, 100, 97),
+            Color32::from_rgb(211, 237, 234),
+            Color32::from_rgb(108, 126, 145),
+        )
+    };
+    let border = visuals.widgets.noninteractive.bg_stroke.color;
+    let widgets = &mut visuals.widgets;
+    for (widget, stroke) in [
+        (&mut widgets.inactive, Stroke::new(1.0_f32, border)),
+        (&mut widgets.hovered, Stroke::new(1.0_f32, hover)),
+        (&mut widgets.active, Stroke::new(2.0_f32, focus)),
+        (&mut widgets.open, Stroke::new(1.0_f32, focus)),
+    ] {
+        widget.rounding = radius::CONTROL.into();
+        widget.bg_stroke = stroke;
+        widget.expansion = 0.0;
+    }
+    visuals.selection.bg_fill = selection;
+    visuals.selection.stroke = Stroke::new(1.0_f32, focus);
+    visuals.window_rounding = radius::CONTROL.into();
+    visuals.window_stroke = Stroke::new(1.0_f32, border);
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +155,11 @@ pub(crate) fn section_with_header_action(
                     ui.label(RichText::new(title).size(type_size::SECTION_TITLE).strong());
                     if !description.is_empty() {
                         ui.add_space(2.0);
-                        ui.label(RichText::new(description).weak().size(type_size::HELP));
+                        ui.label(
+                            RichText::new(description)
+                                .color(muted_text(ui.visuals()))
+                                .size(type_size::HELP),
+                        );
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), add_action);
@@ -124,7 +172,11 @@ pub(crate) fn section_with_header_action(
 pub(crate) fn setting_label(ui: &mut Ui, label: &str, description: &str) {
     ui.label(RichText::new(label).size(type_size::LABEL).strong());
     ui.add_space(2.0);
-    ui.label(RichText::new(description).weak().size(type_size::HELP));
+    ui.label(
+        RichText::new(description)
+            .color(muted_text(ui.visuals()))
+            .size(type_size::HELP),
+    );
 }
 
 pub(crate) fn status_badge(ui: &mut Ui, text: &str, kind: StatusKind) -> egui::Response {
@@ -143,6 +195,8 @@ fn status_badge_sized(ui: &mut Ui, text: &str, kind: StatusKind, compact: bool) 
     };
     let text_color = match kind {
         StatusKind::Muted => ui.visuals().text_color(),
+        StatusKind::Success if !ui.visuals().dark_mode => Color32::from_rgb(33, 114, 52),
+        StatusKind::Warning if !ui.visuals().dark_mode => Color32::from_rgb(120, 88, 14),
         _ => accent,
     };
     let text_style = if compact {
@@ -160,7 +214,7 @@ fn status_badge_sized(ui: &mut Ui, text: &str, kind: StatusKind, compact: bool) 
     };
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let fill = ui.visuals().extreme_bg_color;
-    let stroke = Stroke::new(1.0, accent.gamma_multiply(0.65));
+    let stroke = Stroke::new(1.0_f32, accent.gamma_multiply(0.65));
     ui.painter().rect(rect, radius::PILL, fill, stroke);
 
     let dot_radius = if compact { 5.0 } else { 6.0 };
@@ -207,6 +261,14 @@ pub(crate) fn tabs<T: Copy + PartialEq>(ui: &mut Ui, selected: &mut T, labels: &
 pub(crate) fn nav_item(ui: &mut Ui, label: &str, icon: NavIcon, selected: bool) -> egui::Response {
     let desired = egui::vec2(ui.available_width(), spacing::NAV_ROW_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
     let visuals = ui.visuals();
 
     let fill = if selected {
@@ -216,8 +278,10 @@ pub(crate) fn nav_item(ui: &mut Ui, label: &str, icon: NavIcon, selected: bool) 
     } else {
         visuals.panel_fill
     };
-    let stroke = if selected {
-        Stroke::new(1.0, color::ACCENT)
+    let stroke = if response.has_focus() {
+        ui.visuals().widgets.active.bg_stroke
+    } else if selected {
+        Stroke::NONE
     } else if response.hovered() {
         visuals.widgets.hovered.bg_stroke
     } else {
@@ -226,7 +290,7 @@ pub(crate) fn nav_item(ui: &mut Ui, label: &str, icon: NavIcon, selected: bool) 
     ui.painter().rect(rect, radius::CONTROL, fill, stroke);
 
     let content_color = if selected {
-        Color32::WHITE
+        Color32::from_rgb(12, 24, 28)
     } else {
         visuals.text_color()
     };
@@ -273,15 +337,22 @@ pub(crate) fn enabled_badge_button(ui: &mut Ui, enabled: bool) -> egui::Response
         egui::TextStyle::Body.resolve(ui.style()),
         text_color,
     );
-    let desired = egui::vec2((galley.size().x + 42.0).max(84.0), 30.0);
+    let desired = egui::vec2((galley.size().x + 42.0).max(84.0), spacing::CONTROL_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), enabled, text)
+    });
     let fill = if response.hovered() {
         ui.visuals().widgets.hovered.bg_fill
     } else {
         ui.visuals().extreme_bg_color
     };
-    ui.painter()
-        .rect(rect, radius::PILL, fill, Stroke::new(1.0, accent));
+    let stroke = if response.has_focus() {
+        ui.visuals().widgets.active.bg_stroke
+    } else {
+        Stroke::new(1.0_f32, accent)
+    };
+    ui.painter().rect(rect, radius::CONTROL, fill, stroke);
 
     let dot_center = egui::pos2(rect.left() + 15.0, rect.center().y);
     ui.painter().circle_filled(dot_center, 6.0, accent);
@@ -298,14 +369,14 @@ pub(crate) fn enabled_badge_button(ui: &mut Ui, enabled: bool) -> egui::Response
 
 pub(crate) fn command_button(ui: &mut Ui, label: &str) -> egui::Response {
     ui.add_sized(
-        [96.0, 30.0],
+        [96.0, spacing::CONTROL_HEIGHT],
         egui::Button::new(RichText::new(label).size(type_size::STATUS)).rounding(radius::CONTROL),
     )
 }
 
 pub(crate) fn accent_command_button(ui: &mut Ui, label: &str) -> egui::Response {
     ui.add_sized(
-        [76.0, 30.0],
+        [76.0, spacing::CONTROL_HEIGHT],
         egui::Button::new(
             RichText::new(label)
                 .size(type_size::STATUS)
@@ -328,12 +399,13 @@ pub(crate) fn icon_button(
             .color(accent)
             .strong(),
     )
-    .rounding(radius::PILL);
-    ui.add_sized([28.0, 28.0], button).on_hover_text(tooltip)
+    .rounding(radius::CONTROL);
+    ui.add_sized([spacing::CONTROL_HEIGHT; 2], button)
+        .on_hover_text(tooltip)
 }
 
 fn draw_checkmark(ui: &Ui, center: egui::Pos2) {
-    let check_stroke = Stroke::new(1.6, Color32::WHITE);
+    let check_stroke = Stroke::new(1.6_f32, Color32::WHITE);
     ui.painter().line_segment(
         [
             center + egui::vec2(-3.0, 0.0),
@@ -460,7 +532,7 @@ pub(crate) fn callout(
     };
     let frame = egui::Frame::none()
         .fill(extreme_bg)
-        .stroke(egui::Stroke::new(1.0, border_color))
+        .stroke(egui::Stroke::new(1.0_f32, border_color))
         .rounding(radius::CONTROL)
         .inner_margin(egui::Margin {
             left: 14.0,
