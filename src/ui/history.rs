@@ -1,23 +1,29 @@
 use crate::types::{AppState, PowerEvent};
 use crate::ui::design;
-use chrono::{DateTime, Duration, Local, NaiveDate};
-use egui::{RichText, Stroke, Ui};
+#[cfg(test)]
+use chrono::Local;
+use egui::RichText;
+use egui_extras::{Column, TableBuilder};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EventPlanKind {
-    LowPower,
-    Standard,
-    Performance,
-    Other,
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PowerSourceFilter {
+    #[default]
+    All,
+    Ac,
+    Battery,
 }
 
-struct HistorySummary {
-    event_count: usize,
-    last_switch: String,
-    high_performance_trigger: String,
+impl PowerSourceFilter {
+    fn matches(self, event: &PowerEvent) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ac => !event.on_battery,
+            Self::Battery => event.on_battery,
+        }
+    }
 }
 
-pub(crate) fn render(ui: &mut Ui, state: &AppState) {
+pub(crate) fn render(ui: &mut egui::Ui, state: &AppState) {
     crate::ui::padded_page(ui, |ui| {
         design::section_with_header_action(
             ui,
@@ -32,42 +38,13 @@ pub(crate) fn render(ui: &mut Ui, state: &AppState) {
                 }
             },
             |ui| {
-                render_summary(ui, &build_summary(&state.recent_events));
-                ui.add_space(design::spacing::ROW_GAP);
-                render_event_feed(ui, state);
+                render_event_table(ui, state);
             },
         );
     });
 }
 
-fn render_summary(ui: &mut Ui, summary: &HistorySummary) {
-    ui.horizontal_wrapped(|ui| {
-        design::chip(
-            ui,
-            &format!("{} events", summary.event_count),
-            design::ChipTone::Muted,
-        );
-        ui.add_space(10.0);
-        design::chip(
-            ui,
-            &format!("Last switch: {}", summary.last_switch),
-            design::ChipTone::Muted,
-        );
-        if summary.high_performance_trigger != "-" {
-            ui.add_space(10.0);
-            design::chip(
-                ui,
-                &format!(
-                    "High Performance trigger: {}",
-                    summary.high_performance_trigger
-                ),
-                design::ChipTone::Warning,
-            );
-        }
-    });
-}
-
-fn render_event_feed(ui: &mut Ui, state: &AppState) {
+fn render_event_table(ui: &mut egui::Ui, state: &AppState) {
     if state.recent_events.is_empty() {
         ui.label(
             RichText::new("No recent plan events yet.")
@@ -77,98 +54,137 @@ fn render_event_feed(ui: &mut Ui, state: &AppState) {
         return;
     }
 
-    let now = Local::now();
-    let mut last_group: Option<NaiveDate> = None;
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for event in &state.recent_events {
-                let event_date = event.ts.date_naive();
-                if last_group != Some(event_date) {
-                    if last_group.is_some() {
-                        ui.add_space(design::spacing::ROW_GAP);
-                    }
-                    ui.label(
-                        RichText::new(date_group_label(event.ts, now))
-                            .weak()
-                            .strong()
-                            .size(design::type_size::STATUS),
-                    );
-                    ui.add_space(4.0);
-                    last_group = Some(event_date);
-                }
-                render_event_row(ui, event);
-            }
-        });
-}
+    let search_id = egui::Id::new("history_search");
+    let filter_id = egui::Id::new("history_power_source_filter");
+    let mut search = ui.data(|data| data.get_temp::<String>(search_id).unwrap_or_default());
+    let mut power_filter = ui
+        .data(|data| data.get_temp::<PowerSourceFilter>(filter_id))
+        .unwrap_or_default();
 
-fn render_event_row(ui: &mut Ui, event: &PowerEvent) {
-    let border_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
-    egui::Frame::none()
-        .stroke(Stroke::new(1.0, border_color))
-        .rounding(design::radius::SECTION)
-        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-        .show(ui, |ui| {
+    let previous_filter = power_filter;
+    let search_changed = ui
+        .horizontal_wrapped(|ui| {
+            let changed = ui
+                .horizontal(|ui| {
+                    let label = ui.label("Search");
+                    ui.add_sized(
+                        [240.0, design::spacing::CONTROL_HEIGHT],
+                        egui::TextEdit::singleline(&mut search)
+                            .hint_text("Plan, trigger, or power source")
+                            .margin(egui::vec2(8.0, 5.0)),
+                    )
+                    .labelled_by(label.id)
+                    .changed()
+                })
+                .inner;
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.set_min_height(36.0);
-                let time_str = event.ts.format("%H:%M:%S").to_string();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(80.0, 36.0),
-                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                    |ui| {
-                        ui.label(
-                            RichText::new(&time_str)
-                                .monospace()
-                                .size(design::type_size::LABEL),
+                let label = ui.label("Power source");
+                egui::ComboBox::from_id_source(filter_id)
+                    .width(100.0)
+                    .selected_text(match power_filter {
+                        PowerSourceFilter::All => "All",
+                        PowerSourceFilter::Ac => "AC",
+                        PowerSourceFilter::Battery => "Battery",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut power_filter, PowerSourceFilter::All, "All");
+                        ui.selectable_value(&mut power_filter, PowerSourceFilter::Ac, "AC");
+                        ui.selectable_value(
+                            &mut power_filter,
+                            PowerSourceFilter::Battery,
+                            "Battery",
                         );
-                    },
-                );
-                ui.add_space(6.0);
-                design::plan_pill(ui, &event.plan_name);
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(trigger_label(&event.trigger)).size(design::type_size::LABEL),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    design::chip(
-                        ui,
-                        &power_label(event.on_battery, event.battery_pct),
-                        design::ChipTone::Muted,
-                    );
+                    })
+                    .response
+                    .labelled_by(label.id);
+            });
+            changed
+        })
+        .inner;
+    ui.add_space(6.0);
+    let query = search.trim().to_lowercase();
+    ui.data_mut(|data| {
+        data.insert_temp(search_id, search);
+        data.insert_temp(filter_id, power_filter);
+    });
+    let events: Vec<_> = state
+        .recent_events
+        .iter()
+        .filter(|event| power_filter.matches(event) && event_matches_search(event, &query))
+        .collect();
+    ui.label(
+        RichText::new(format!(
+            "{} of {} events",
+            events.len(),
+            state.recent_events.len()
+        ))
+        .weak()
+        .size(design::type_size::HELP),
+    );
+    if events.is_empty() {
+        ui.label("No events match these filters.");
+        return;
+    }
+
+    let table_height = (ui.available_height() - 32.0).max(0.0);
+    let mut table = TableBuilder::new(ui)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .max_scroll_height(table_height)
+        .column(Column::initial(159.0).at_least(150.0).clip(true))
+        .column(Column::initial(150.0).at_least(112.0).clip(true))
+        .column(Column::remainder().clip(true))
+        .column(Column::exact(112.0).clip(true));
+    if search_changed || previous_filter != power_filter {
+        table = table.vertical_scroll_offset(0.0);
+    }
+    table
+        .header(28.0, |mut header| {
+            header.col(|ui| {
+                ui.strong("Time");
+            });
+            header.col(|ui| {
+                ui.strong("Plan");
+            });
+            header.col(|ui| {
+                ui.strong("Trigger");
+            });
+            header.col(|ui| {
+                ui.strong("Power source");
+            });
+        })
+        .body(|body| {
+            body.rows(32.0_f32, events.len(), |mut row| {
+                let event = events[row.index()];
+                row.col(|ui| {
+                    ui.label(event.ts.format("%Y-%m-%d %H:%M:%S").to_string());
+                });
+                row.col(|ui| {
+                    ui.add(egui::Label::new(&event.plan_name).truncate())
+                        .on_hover_text(&event.plan_name);
+                });
+                row.col(|ui| {
+                    let label = trigger_label(&event.trigger);
+                    ui.add(egui::Label::new(label).truncate())
+                        .on_hover_text(&event.trigger);
+                });
+                row.col(|ui| {
+                    ui.label(power_label(event.on_battery, event.battery_pct));
                 });
             });
         });
-    ui.add_space(6.0);
 }
 
-fn build_summary(events: &std::collections::VecDeque<PowerEvent>) -> HistorySummary {
-    let last_switch = events.front().map_or_else(
-        || "-".to_string(),
-        |event| event.ts.format("%H:%M:%S").to_string(),
-    );
-    let high_performance_trigger = events
-        .iter()
-        .find(|event| matches!(plan_kind(&event.plan_name), EventPlanKind::Performance))
-        .map_or_else(|| "-".to_string(), |event| short_trigger(&event.trigger));
-
-    HistorySummary {
-        event_count: events.len(),
-        last_switch,
-        high_performance_trigger,
-    }
-}
-
-fn plan_kind(plan_name: &str) -> EventPlanKind {
-    let lower = plan_name.to_lowercase();
-    if lower.contains("performance") || lower.contains("ultra") || lower.contains("high") {
-        EventPlanKind::Performance
-    } else if lower.contains("saver") || lower.contains("low") {
-        EventPlanKind::LowPower
-    } else if lower.contains("balanced") || lower.contains("standard") {
-        EventPlanKind::Standard
-    } else {
-        EventPlanKind::Other
-    }
+fn event_matches_search(event: &PowerEvent, search: &str) -> bool {
+    search.is_empty()
+        || event.plan_name.to_lowercase().contains(search)
+        || event.trigger.to_lowercase().contains(search)
+        || trigger_label(&event.trigger)
+            .to_lowercase()
+            .contains(search)
+        || power_label(event.on_battery, event.battery_pct)
+            .to_lowercase()
+            .contains(search)
 }
 
 fn trigger_label(trigger: &str) -> String {
@@ -180,19 +196,9 @@ fn trigger_label(trigger: &str) -> String {
         "startup" => "Startup".to_string(),
         "hold expired" => "Hold timer expired".to_string(),
         "manual" => "Manual override".to_string(),
-        _ if trigger.trim().to_lowercase().ends_with(".exe") => {
-            format!("Triggered by {}", trigger.trim())
-        }
+        _ if trigger.trim().to_lowercase().ends_with(".exe") => trigger.trim().to_owned(),
         _ => capitalize_first(trigger.trim()),
     }
-}
-
-fn short_trigger(trigger: &str) -> String {
-    let label = trigger_label(trigger);
-    label
-        .strip_prefix("Triggered by ")
-        .unwrap_or(label.as_str())
-        .to_string()
 }
 
 fn capitalize_first(text: &str) -> String {
@@ -201,18 +207,6 @@ fn capitalize_first(text: &str) -> String {
         return String::new();
     };
     first.to_uppercase().chain(chars).collect()
-}
-
-fn date_group_label(ts: DateTime<Local>, now: DateTime<Local>) -> String {
-    let date = ts.date_naive();
-    let today = now.date_naive();
-    if date == today {
-        "Today".to_string()
-    } else if date == today - Duration::days(1) {
-        "Yesterday".to_string()
-    } else {
-        date.format("%Y-%m-%d").to_string()
-    }
 }
 
 fn power_label(on_battery: bool, battery_pct: Option<u8>) -> String {
@@ -264,9 +258,25 @@ fn spawn_no_window(prog: &str, args: &[&str]) -> std::io::Result<std::process::C
 mod tests {
     use super::*;
 
+    fn event(
+        plan_name: &str,
+        trigger: &str,
+        on_battery: bool,
+        battery_pct: Option<u8>,
+    ) -> PowerEvent {
+        PowerEvent {
+            ts: Local::now(),
+            plan_name: plan_name.to_string(),
+            plan_guid: String::new(),
+            trigger: trigger.to_string(),
+            on_battery,
+            battery_pct,
+        }
+    }
+
     #[test]
     fn trigger_label_turns_raw_reasons_into_user_copy() {
-        assert_eq!(trigger_label("rustc.exe"), "Triggered by rustc.exe");
+        assert_eq!(trigger_label("rustc.exe"), "rustc.exe");
         assert_eq!(trigger_label("input resumed"), "Input resumed");
         assert_eq!(
             trigger_label("cpu above threshold"),
@@ -277,20 +287,26 @@ mod tests {
     }
 
     #[test]
-    fn plan_kind_detects_common_power_plan_names() {
-        assert!(matches!(
-            plan_kind("Ultra performance"),
-            EventPlanKind::Performance
-        ));
-        assert!(matches!(plan_kind("Power saver"), EventPlanKind::LowPower));
-        assert!(matches!(plan_kind("Balanced"), EventPlanKind::Standard));
+    fn search_matches_plan_trigger_and_power_source_case_insensitively() {
+        let event = event("Balanced", "Rustc.exe", true, Some(63));
+        assert!(event_matches_search(&event, &"BALANCED".to_lowercase()));
+        assert!(event_matches_search(&event, "rustc"));
+        assert!(event_matches_search(&event, "battery 63%"));
+        assert!(event_matches_search(&event, ""));
+        assert!(!event_matches_search(&event, "missing"));
+        let hold = self::event("Balanced", "hold expired", false, None);
+        assert!(event_matches_search(&hold, "timer"));
     }
 
     #[test]
-    fn date_group_label_uses_relative_names_for_recent_days() {
-        let now = Local::now();
-        assert_eq!(date_group_label(now, now), "Today");
-        assert_eq!(date_group_label(now - Duration::days(1), now), "Yesterday");
+    fn power_source_filter_matches_ac_battery_and_missing_percent() {
+        let ac = event("Balanced", "manual", false, None);
+        let battery = event("Balanced", "manual", true, None);
+        assert!(PowerSourceFilter::Ac.matches(&ac));
+        assert!(!PowerSourceFilter::Ac.matches(&battery));
+        assert!(PowerSourceFilter::Battery.matches(&battery));
+        assert!(!PowerSourceFilter::Battery.matches(&ac));
+        assert!(event_matches_search(&battery, "battery"));
     }
 
     #[test]
