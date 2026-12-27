@@ -1,13 +1,10 @@
-use crate::config::{Config, PlanTimeRangeMode};
-use crate::db;
-use crate::types::{AppState, CpuHistoryPoint, MonitorCommand};
-use crate::ui::design;
+use crate::config::{Config, PlanTimeRangeMode, ALL_RETAINED_MINUTES};
+use crate::types::AppState;
+use crate::ui::{design, report};
 use egui::{self, Align, Align2, Color32, Layout, Mesh, Pos2, RichText, Sense, Shape, Stroke, Ui};
-use std::collections::BTreeMap;
-use std::sync::mpsc;
 
-const CPU_GRAPH_HEIGHT: f32 = 220.0;
-const CPU_GRAPH_Y_MAX: f32 = 100.0;
+const CPU_GRAPH_HEIGHT: f32 = 160.0;
+const CPU_GRAPH_Y_MAX: f64 = 100.0;
 const CPU_GATE_COLOR: Color32 = design::color::DANGER;
 const NOW_BAND_WIDE_THRESHOLD: f32 = 860.0;
 const CONFIG_PANEL_WIDE_THRESHOLD: f32 = 760.0;
@@ -35,7 +32,7 @@ mod tests {
                 energy: None,
             },
             CpuHistoryPoint {
-                ts: now + Duration::minutes(5),
+                ts: now + Duration::seconds(30),
                 average_percent: 12.0,
                 current_mhz: None,
                 base_mhz: None,
@@ -46,17 +43,17 @@ mod tests {
             },
         ];
 
-        let breakdown = build_plan_time_breakdown(&history);
+        let breakdown = report::summarize_plan_time(&history);
 
         assert_eq!(breakdown.len(), 1);
         assert_eq!(breakdown[0].name, "Balanced");
-        assert_eq!(breakdown[0].seconds, 300.0);
+        assert_eq!(breakdown[0].seconds, 30.0);
     }
 
     #[test]
-    fn plan_time_segments_group_by_plan_time_share() {
+    fn plan_time_groups_by_plan_and_excludes_downtime() {
         let now = Local::now();
-        let history = vec![
+        let mut history = vec![
             CpuHistoryPoint {
                 ts: now,
                 average_percent: 10.0,
@@ -68,7 +65,7 @@ mod tests {
                 energy: None,
             },
             CpuHistoryPoint {
-                ts: now + Duration::minutes(5),
+                ts: now + Duration::seconds(30),
                 average_percent: 12.0,
                 current_mhz: None,
                 base_mhz: None,
@@ -78,7 +75,7 @@ mod tests {
                 energy: None,
             },
             CpuHistoryPoint {
-                ts: now + Duration::minutes(10),
+                ts: now + Duration::seconds(48),
                 average_percent: 8.0,
                 current_mhz: None,
                 base_mhz: None,
@@ -88,7 +85,7 @@ mod tests {
                 energy: None,
             },
             CpuHistoryPoint {
-                ts: now + Duration::minutes(12),
+                ts: now + Duration::seconds(60),
                 average_percent: 12.0,
                 current_mhz: None,
                 base_mhz: None,
@@ -98,7 +95,7 @@ mod tests {
                 energy: None,
             },
             CpuHistoryPoint {
-                ts: now + Duration::minutes(15),
+                ts: now + Duration::seconds(78),
                 average_percent: 16.0,
                 current_mhz: None,
                 base_mhz: None,
@@ -108,7 +105,7 @@ mod tests {
                 energy: None,
             },
             CpuHistoryPoint {
-                ts: now + Duration::minutes(20),
+                ts: now + Duration::seconds(108),
                 average_percent: 15.0,
                 current_mhz: None,
                 base_mhz: None,
@@ -118,13 +115,19 @@ mod tests {
                 energy: None,
             },
         ];
+        let mut after_downtime = history.last().unwrap().clone();
+        after_downtime.ts += Duration::days(1);
+        history.push(after_downtime);
 
-        let segments = build_plan_time_segments(&history);
+        let breakdown = report::summarize_plan_time(&history);
 
-        assert_eq!(segments.len(), 3);
-        assert_eq!(segments[0].seconds, 780.0);
-        assert_eq!(segments[1].seconds, 300.0);
-        assert_eq!(segments[2].seconds, 120.0);
+        assert_eq!(breakdown.len(), 3);
+        assert_eq!(breakdown[0].name, "Balanced");
+        assert_eq!(breakdown[0].seconds, 66.0);
+        assert_eq!(breakdown[1].name, "High Performance");
+        assert_eq!(breakdown[1].seconds, 30.0);
+        assert_eq!(breakdown[2].name, "Power saver");
+        assert_eq!(breakdown[2].seconds, 12.0);
     }
 
     #[test]
@@ -142,9 +145,19 @@ pub(crate) fn render(
     ui: &mut Ui,
     state: &AppState,
     config: &mut Config,
-    tx: &mpsc::Sender<MonitorCommand>,
+    reports: &mut report::Reports,
 ) {
-    let (usage_history, plan_time_history) = load_dashboard_histories(state, config);
+    let usage_minutes = config.general.usage_trend_window_minutes;
+    let plan_minutes = match config.general.plan_time_range_mode {
+        PlanTimeRangeMode::MatchUsageTrend => usage_minutes,
+        PlanTimeRangeMode::AllRetained => ALL_RETAINED_MINUTES,
+    };
+    let usage_history = reports.view(report::Slot::Usage, usage_minutes, state, ui.ctx());
+    let plan_time_history = if plan_minutes == usage_minutes {
+        usage_history.clone()
+    } else {
+        reports.view(report::Slot::PlanTime, plan_minutes, state, ui.ctx())
+    };
     let mut dashboard_preferences_changed = false;
     let mut usage_window_minutes = config.general.usage_trend_window_minutes;
     let mut plan_time_range_mode = config.general.plan_time_range_mode;
@@ -153,45 +166,24 @@ pub(crate) fn render(
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let total_width = ui.available_width();
-                let content_width = total_width.min(1480.0);
-                let margin = (total_width - content_width) / 2.0;
-
-                if margin > 0.0 {
-                    ui.horizontal_top(|ui| {
-                        ui.add_space(margin);
-                        ui.vertical(|ui| {
-                            ui.set_max_width(content_width);
-                            render_now_band(ui, state, config);
-                            ui.add_space(design::spacing::SECTION_GAP);
-                            render_configuration_panel(ui, state, config);
-                            ui.add_space(design::spacing::SECTION_GAP);
-                            render_chart_row(
-                                ui,
-                                &usage_history,
-                                &plan_time_history,
-                                config,
-                                &mut usage_window_minutes,
-                                &mut plan_time_range_mode,
-                                &mut dashboard_preferences_changed,
-                            );
-                        });
+                let margin = ((ui.available_width() - 1200.0) / 2.0).max(0.0);
+                egui::Frame::none()
+                    .inner_margin(egui::Margin::symmetric(margin, 0.0))
+                    .show(ui, |ui| {
+                        render_now_band(ui, state, config);
+                        ui.add_space(design::spacing::SECTION_GAP);
+                        render_chart_row(
+                            ui,
+                            &usage_history,
+                            &plan_time_history,
+                            config,
+                            &mut usage_window_minutes,
+                            &mut plan_time_range_mode,
+                            &mut dashboard_preferences_changed,
+                        );
+                        ui.add_space(design::spacing::SECTION_GAP);
+                        render_configuration_panel(ui, state, config);
                     });
-                } else {
-                    render_now_band(ui, state, config);
-                    ui.add_space(design::spacing::SECTION_GAP);
-                    render_configuration_panel(ui, state, config);
-                    ui.add_space(design::spacing::SECTION_GAP);
-                    render_chart_row(
-                        ui,
-                        &usage_history,
-                        &plan_time_history,
-                        config,
-                        &mut usage_window_minutes,
-                        &mut plan_time_range_mode,
-                        &mut dashboard_preferences_changed,
-                    );
-                }
             });
     });
 
@@ -199,62 +191,7 @@ pub(crate) fn render(
         config.general.usage_trend_window_minutes = usage_window_minutes;
         config.general.plan_time_range_mode = plan_time_range_mode;
         let _ = crate::config::save(config);
-        let _ = tx.send(MonitorCommand::UpdateConfig(config.clone()));
     }
-}
-
-fn load_dashboard_histories(
-    state: &AppState,
-    config: &Config,
-) -> (Vec<CpuHistoryPoint>, Vec<CpuHistoryPoint>) {
-    let usage = recent_history_from_state(state, config.general.usage_trend_window_minutes);
-    let plan_time = match config.general.plan_time_range_mode {
-        PlanTimeRangeMode::MatchUsageTrend => usage.clone(),
-        PlanTimeRangeMode::AllRetained => {
-            let Ok(conn) = db::open() else {
-                return (usage, vec![]);
-            };
-            db::query_all_dashboard_samples(&conn).unwrap_or_default()
-        }
-    };
-    (usage, plan_time)
-}
-
-fn recent_history_from_state(state: &AppState, minutes: u64) -> Vec<CpuHistoryPoint> {
-    let threshold = chrono::Local::now() - chrono::Duration::minutes(minutes.max(1).cast_signed());
-    state
-        .cpu_history
-        .iter()
-        .filter(|point| point.ts >= threshold)
-        .cloned()
-        .collect()
-}
-
-fn plan_time_subtitle(plan_time_range_mode: PlanTimeRangeMode) -> &'static str {
-    match plan_time_range_mode {
-        PlanTimeRangeMode::MatchUsageTrend => {
-            "Share of sampled time by active plan for the selected usage range"
-        }
-        PlanTimeRangeMode::AllRetained => {
-            "Share of sampled time by active plan across all retained dashboard data"
-        }
-    }
-}
-
-fn usage_trend_window_selector(ui: &mut Ui, usage_window_minutes: &mut u64, changed: &mut bool) {
-    egui::ComboBox::from_id_source("usage_trend_window_combo")
-        .selected_text(format!("{}m", *usage_window_minutes))
-        .width(96.0)
-        .show_ui(ui, |ui| {
-            for minutes in [15_u64, 30, 60, 90, 120] {
-                if ui
-                    .selectable_value(usage_window_minutes, minutes, format!("{minutes}m"))
-                    .changed()
-                {
-                    *changed = true;
-                }
-            }
-        });
 }
 
 fn plan_time_range_selector(
@@ -294,8 +231,8 @@ fn plan_time_range_selector(
 
 fn render_chart_row(
     ui: &mut Ui,
-    usage_history: &[CpuHistoryPoint],
-    plan_time_history: &[CpuHistoryPoint],
+    usage_history: &report::View,
+    plan_time_history: &report::View,
     config: &Config,
     usage_window_minutes: &mut u64,
     plan_time_range_mode: &mut PlanTimeRangeMode,
@@ -353,40 +290,34 @@ fn render_chart_row(
 
 fn render_usage_trend_tile(
     ui: &mut Ui,
-    usage_history: &[CpuHistoryPoint],
+    usage_history: &report::View,
     config: &Config,
     usage_window_minutes: &mut u64,
     changed: &mut bool,
 ) {
-    let usage_window_label = *usage_window_minutes;
     design::section_with_header_action(
         ui,
         "Usage Trend",
         "",
         |ui| {
-            usage_trend_window_selector(ui, usage_window_minutes, changed);
+            report::window_selector(ui, "usage_trend_range", usage_window_minutes, changed);
         },
         |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "CPU average over the last {usage_window_label} minutes"
-                ))
-                .weak()
-                .size(design::type_size::HELP),
-            );
-            ui.add_space(8.0);
-            render_cpu_history_chart(ui, usage_history, config);
+            usage_history.show(ui, |ui, history| {
+                render_cpu_history_chart(ui, history, config);
+                ui.add_space(4.0);
+                history.coverage(ui);
+            });
         },
     );
 }
 
 fn render_plan_time_tile(
     ui: &mut Ui,
-    plan_time_history: &[CpuHistoryPoint],
+    plan_time_history: &report::View,
     plan_time_range_mode: &mut PlanTimeRangeMode,
     changed: &mut bool,
 ) {
-    let subtitle = plan_time_subtitle(*plan_time_range_mode);
     design::section_with_header_action(
         ui,
         "Plan Time",
@@ -395,9 +326,11 @@ fn render_plan_time_tile(
             plan_time_range_selector(ui, plan_time_range_mode, changed);
         },
         |ui| {
-            ui.label(RichText::new(subtitle).weak().size(design::type_size::HELP));
-            ui.add_space(8.0);
-            render_plan_time_timeline(ui, plan_time_history);
+            plan_time_history.show(ui, |ui, history| {
+                render_plan_time_timeline(ui, history.plan_time());
+                ui.add_space(4.0);
+                history.coverage(ui);
+            });
         },
     );
 }
@@ -429,20 +362,7 @@ fn now_metric(ui: &mut Ui, label: &str, value: &str, sub: &str, accent: bool) {
     });
 }
 
-fn now_band_left_block(
-    ui: &mut Ui,
-    plan_name: &str,
-    turbo_rescue_enabled: bool,
-    hold_remaining_secs: Option<f32>,
-) {
-    ui.label(
-        RichText::new("ACTIVE PLAN")
-            .size(design::type_size::KICKER)
-            .weak(),
-    );
-    ui.add_space(4.0);
-    design::plan_pill(ui, plan_name);
-    ui.add_space(6.0);
+fn now_band_status(ui: &mut Ui, turbo_rescue_enabled: bool, hold_remaining_secs: Option<f32>) {
     ui.horizontal_wrapped(|ui| {
         design::compact_status_badge(ui, "Monitoring", design::StatusKind::Success);
         //ui.add_space(4.0);
@@ -485,11 +405,6 @@ fn render_now_band(ui: &mut Ui, state: &AppState, config: &Config) {
     design::section(ui, "Now", "", |ui| {
         let content_width = ui.available_width();
         let wide = content_width >= NOW_BAND_WIDE_THRESHOLD;
-
-        let plan_name = state
-            .current_plan
-            .as_ref()
-            .map_or("Unknown", |p| p.name.as_str());
 
         let is_boosted = match (
             state.cpu_frequency.max_mhz,
@@ -535,9 +450,8 @@ fn render_now_band(ui: &mut Ui, state: &AppState, config: &Config) {
                     egui::vec2(left_width, 0.0),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        now_band_left_block(
+                        now_band_status(
                             ui,
-                            plan_name,
                             config.general.turbo_rescue_enabled,
                             state.hold_remaining_secs,
                         );
@@ -566,9 +480,8 @@ fn render_now_band(ui: &mut Ui, state: &AppState, config: &Config) {
                 });
             });
         } else {
-            now_band_left_block(
+            now_band_status(
                 ui,
-                plan_name,
                 config.general.turbo_rescue_enabled,
                 state.hold_remaining_secs,
             );
@@ -703,8 +616,8 @@ fn render_configuration_panel(ui: &mut Ui, state: &AppState, config: &Config) {
     });
 }
 
-fn render_cpu_history_chart(ui: &mut Ui, history: &[CpuHistoryPoint], config: &Config) {
-    let desired_width = ui.available_width().max(160.0);
+fn render_cpu_history_chart(ui: &mut Ui, history: &report::History, config: &Config) {
+    let desired_width = ui.available_width();
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(desired_width, CPU_GRAPH_HEIGHT), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -716,56 +629,49 @@ fn render_cpu_history_chart(ui: &mut Ui, history: &[CpuHistoryPoint], config: &C
         visuals.widgets.noninteractive.bg_stroke,
     );
 
-    if history.is_empty() {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            format!(
-                "Gathering CPU quiet-window samples ({}s window)",
-                config.general.cpu_average_window_seconds
-            ),
-            egui::TextStyle::Body.resolve(ui.style()),
-            visuals.weak_text_color(),
-        );
-        return;
-    }
-
     let plot_rect = egui::Rect::from_min_max(
         Pos2::new(rect.left() + 38.0, rect.top() + 12.0),
         Pos2::new(rect.right() - 12.0, rect.bottom() - 12.0),
     );
-    let threshold = config.general.cpu_average_threshold_percent as f32;
-    let y_max = CPU_GRAPH_Y_MAX;
-    let latest = chrono::Local::now();
-    let window_start =
-        latest - chrono::Duration::minutes(config.general.usage_trend_window_minutes.cast_signed());
-    let total_millis = (latest - window_start).num_milliseconds().max(1) as f32;
-
-    let to_x = |ts: chrono::DateTime<chrono::Local>| {
-        let elapsed = (ts - window_start)
-            .num_milliseconds()
-            .clamp(0, total_millis as i64) as f32;
-        plot_rect.left() + (elapsed / total_millis) * plot_rect.width()
+    let threshold = f64::from(config.general.cpu_average_threshold_percent);
+    let to_x = |ts| plot_rect.left() + history.x_fraction(ts) * plot_rect.width();
+    let to_y = |value: f64| {
+        plot_rect.bottom() - (value / CPU_GRAPH_Y_MAX).clamp(0.0, 1.0) as f32 * plot_rect.height()
     };
-    let to_y =
-        |value: f32| plot_rect.bottom() - (value / y_max).clamp(0.0, 1.0) * plot_rect.height();
 
-    for percent in [0.0_f32, 20.0, 40.0, 60.0, 80.0, 100.0] {
+    for percent in [0.0, 20.0, 40.0, 60.0, 80.0, 100.0] {
         let y = to_y(percent);
         painter.line_segment(
             [
                 Pos2::new(plot_rect.left(), y),
                 Pos2::new(plot_rect.right(), y),
             ],
-            Stroke::new(1.0, Color32::from_gray(50)),
+            Stroke::new(
+                1.0_f32,
+                visuals
+                    .widgets
+                    .noninteractive
+                    .bg_stroke
+                    .color
+                    .gamma_multiply(0.45),
+            ),
         );
         painter.text(
             Pos2::new(plot_rect.left() - 8.0, y),
             Align2::RIGHT_CENTER,
             format!("{percent:.0}"),
             egui::TextStyle::Small.resolve(ui.style()),
-            visuals.weak_text_color(),
+            design::muted_text(visuals),
         );
+    }
+
+    render_cpu_plan_fill(&painter, history, plot_rect, &to_x, &to_y);
+
+    for stroke in [
+        Stroke::new(4.0_f32, visuals.extreme_bg_color.gamma_multiply(0.85)),
+        Stroke::new(2.0_f32, visuals.text_color()),
+    ] {
+        history.draw_series(&painter, plot_rect, report::Series::Cpu, to_y, stroke);
     }
 
     let threshold_y = to_y(threshold);
@@ -774,7 +680,7 @@ fn render_cpu_history_chart(ui: &mut Ui, history: &[CpuHistoryPoint], config: &C
             Pos2::new(plot_rect.left(), threshold_y),
             Pos2::new(plot_rect.right(), threshold_y),
         ],
-        Stroke::new(1.5, CPU_GATE_COLOR),
+        Stroke::new(1.5_f32, CPU_GATE_COLOR),
     );
     painter.text(
         Pos2::new(plot_rect.left(), threshold_y - 4.0),
@@ -784,52 +690,18 @@ fn render_cpu_history_chart(ui: &mut Ui, history: &[CpuHistoryPoint], config: &C
         CPU_GATE_COLOR,
     );
 
-    if history.len() == 1 {
-        let point = &history[0];
-        let x = to_x(point.ts);
-        let y = to_y(point.average_percent);
-        painter.line_segment(
-            [Pos2::new(x, plot_rect.bottom()), Pos2::new(x, y)],
-            Stroke::new(2.0, visuals.text_color()),
-        );
-        painter.circle_filled(Pos2::new(x, y), 3.5, visuals.text_color());
-        return;
-    }
-
-    render_cpu_plan_fill(&painter, history, plot_rect, &to_x, &to_y);
-
-    let line_points: Vec<Pos2> = history
-        .iter()
-        .map(|point| Pos2::new(to_x(point.ts), to_y(point.average_percent)))
-        .collect();
-    painter.add(Shape::line(
-        line_points.clone(),
-        Stroke::new(4.0, visuals.extreme_bg_color.gamma_multiply(0.85)),
-    ));
-    painter.add(Shape::line(
-        line_points.clone(),
-        Stroke::new(2.0, visuals.text_color()),
-    ));
-
     if let Some(pointer_pos) = response.hover_pos().filter(|pos| plot_rect.contains(*pos)) {
-        if let Some((point, position)) =
-            history
-                .iter()
-                .zip(line_points.iter())
-                .min_by(|(_, left_pos), (_, right_pos)| {
-                    (left_pos.x - pointer_pos.x)
-                        .abs()
-                        .total_cmp(&(right_pos.x - pointer_pos.x).abs())
-                })
-        {
+        let fraction = (pointer_pos.x - plot_rect.left()) / plot_rect.width();
+        if let Some(point) = history.hover(fraction, report::Series::Cpu) {
+            let position = Pos2::new(to_x(point.ts), to_y(f64::from(point.average_percent)));
             painter.line_segment(
                 [
                     Pos2::new(position.x, plot_rect.top()),
                     Pos2::new(position.x, plot_rect.bottom()),
                 ],
-                Stroke::new(1.0, visuals.widgets.hovered.bg_stroke.color),
+                Stroke::new(1.0_f32, visuals.widgets.hovered.bg_stroke.color),
             );
-            painter.circle_filled(*position, 4.5, visuals.text_color());
+            painter.circle_filled(position, 4.5, visuals.text_color());
             response.on_hover_ui_at_pointer(|ui| {
                 ui.label(&point.plan_name);
                 ui.label(format!("CPU: {:.1}%", point.average_percent));
@@ -842,21 +714,28 @@ fn render_cpu_history_chart(ui: &mut Ui, history: &[CpuHistoryPoint], config: &C
 
 fn render_cpu_plan_fill(
     painter: &egui::Painter,
-    history: &[CpuHistoryPoint],
+    history: &report::History,
     plot_rect: egui::Rect,
     to_x: &impl Fn(chrono::DateTime<chrono::Local>) -> f32,
-    to_y: &impl Fn(f32) -> f32,
+    to_y: &impl Fn(f64) -> f32,
 ) {
+    let columns = (plot_rect.width() * painter.ctx().pixels_per_point()).ceil() as usize;
+    let series = history.series(report::Series::Cpu, columns);
+    let points = history.points();
     let mut mesh = Mesh::default();
-    for pair in history.windows(2) {
-        let left = &pair[0];
-        let right = &pair[1];
-        let fill = left.plan_kind.color().gamma_multiply(0.9);
+    for pair in series.windows(2) {
+        let (left, right) = (&pair[0], &pair[1]);
+        if left.segment != right.segment {
+            continue;
+        }
+        let left_x = to_x(points[left.index].ts);
+        let right_x = to_x(points[right.index].ts);
+        let fill = points[left.index].plan_kind.color().gamma_multiply(0.9);
         let base = mesh.vertices.len() as u32;
-        mesh.colored_vertex(Pos2::new(to_x(left.ts), plot_rect.bottom()), fill);
-        mesh.colored_vertex(Pos2::new(to_x(left.ts), to_y(left.average_percent)), fill);
-        mesh.colored_vertex(Pos2::new(to_x(right.ts), plot_rect.bottom()), fill);
-        mesh.colored_vertex(Pos2::new(to_x(right.ts), to_y(right.average_percent)), fill);
+        mesh.colored_vertex(Pos2::new(left_x, plot_rect.bottom()), fill);
+        mesh.colored_vertex(Pos2::new(left_x, to_y(left.value)), fill);
+        mesh.colored_vertex(Pos2::new(right_x, plot_rect.bottom()), fill);
+        mesh.colored_vertex(Pos2::new(right_x, to_y(right.value)), fill);
         mesh.add_triangle(base, base + 1, base + 2);
         mesh.add_triangle(base + 2, base + 1, base + 3);
     }
@@ -866,155 +745,69 @@ fn render_cpu_plan_fill(
     }
 }
 
-fn render_plan_time_timeline(ui: &mut Ui, history: &[CpuHistoryPoint]) {
-    let desired_width = ui.available_width().max(160.0);
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(desired_width, CPU_GRAPH_HEIGHT), Sense::hover());
-    let painter = ui.painter_at(rect);
-    let visuals = ui.visuals();
-    painter.rect_filled(rect, design::radius::CONTROL, visuals.extreme_bg_color);
-    painter.rect_stroke(
-        rect,
-        design::radius::CONTROL,
-        visuals.widgets.noninteractive.bg_stroke,
-    );
+fn render_plan_time_timeline(ui: &mut Ui, breakdown: &[report::PlanTimeSlice]) {
+    egui::Frame::none()
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .rounding(design::radius::CONTROL)
+        .inner_margin(egui::Margin::same(12.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(CPU_GRAPH_HEIGHT - 24.0);
+            if breakdown.is_empty() {
+                ui.label(
+                    RichText::new("Waiting for enough chart history to summarize plan time").weak(),
+                );
+                return;
+            }
 
-    let segments = build_plan_time_segments(history);
-    let breakdown = build_plan_time_breakdown(history);
-    if breakdown.is_empty() || segments.is_empty() {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "Waiting for enough chart history to summarize plan time",
-            egui::TextStyle::Body.resolve(ui.style()),
-            visuals.weak_text_color(),
-        );
-        return;
-    }
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+            let painter = ui.painter_at(rect);
+            let total_seconds: f32 = breakdown.iter().map(|slice| slice.seconds).sum();
+            let mut x = rect.left();
+            for (index, slice) in breakdown.iter().enumerate() {
+                let right = if index + 1 == breakdown.len() {
+                    rect.right()
+                } else {
+                    (x + rect.width() * (slice.seconds / total_seconds)).min(rect.right())
+                };
+                let segment_rect = egui::Rect::from_min_max(
+                    Pos2::new(x, rect.top()),
+                    Pos2::new(right, rect.bottom()),
+                );
+                painter.rect_filled(
+                    segment_rect,
+                    segment_rounding(index, breakdown.len()),
+                    slice.color,
+                );
+                x = right;
+            }
+            painter.rect_stroke(
+                rect,
+                design::radius::CONTROL,
+                ui.visuals().widgets.noninteractive.bg_stroke,
+            );
 
-    let timeline_rect = egui::Rect::from_min_max(
-        Pos2::new(rect.left() + 20.0, rect.top() + 26.0),
-        Pos2::new(rect.right() - 20.0, rect.top() + 92.0),
-    );
-    let total_seconds: f32 = breakdown.iter().map(|slice| slice.seconds).sum();
-    let mut x = timeline_rect.left();
-    for (index, segment) in segments.iter().enumerate() {
-        let width = timeline_rect.width() * (segment.seconds / total_seconds);
-        let segment_rect = egui::Rect::from_min_max(
-            Pos2::new(x, timeline_rect.top()),
-            Pos2::new(
-                (x + width).min(timeline_rect.right()),
-                timeline_rect.bottom(),
-            ),
-        );
-        painter.rect_filled(
-            segment_rect,
-            segment_rounding(index, segments.len()),
-            segment.color,
-        );
-        x += width;
-    }
-    painter.rect_stroke(timeline_rect, 6.0, visuals.widgets.noninteractive.bg_stroke);
-
-    if let (Some(first), Some(last)) = (history.first(), history.last()) {
-        painter.text(
-            Pos2::new(timeline_rect.left(), timeline_rect.bottom() + 8.0),
-            Align2::LEFT_TOP,
-            first.ts.format("%Y-%m-%d %H:%M").to_string(),
-            egui::TextStyle::Small.resolve(ui.style()),
-            visuals.weak_text_color(),
-        );
-        painter.text(
-            Pos2::new(timeline_rect.right(), timeline_rect.bottom() + 8.0),
-            Align2::RIGHT_TOP,
-            last.ts.format("%Y-%m-%d %H:%M").to_string(),
-            egui::TextStyle::Small.resolve(ui.style()),
-            visuals.weak_text_color(),
-        );
-    }
-
-    render_plan_time_legend(&painter, rect, visuals, &breakdown, total_seconds, ui);
-}
-
-fn render_plan_time_legend(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    visuals: &egui::Visuals,
-    breakdown: &[PlanTimeSlice],
-    total_seconds: f32,
-    ui: &Ui,
-) {
-    let legend_x = rect.left() + 22.0;
-    let mut legend_y = rect.top() + 126.0;
-    for slice in breakdown {
-        painter.rect_filled(
-            egui::Rect::from_min_size(Pos2::new(legend_x, legend_y + 2.0), egui::vec2(10.0, 10.0)),
-            2.0,
-            slice.color,
-        );
-        painter.text(
-            Pos2::new(legend_x + 18.0, legend_y),
-            Align2::LEFT_TOP,
-            format!(
-                "{} - {} ({:.0}%)",
-                slice.name,
-                format_duration(slice.seconds),
-                (slice.seconds / total_seconds) * 100.0
-            ),
-            egui::TextStyle::Body.resolve(ui.style()),
-            visuals.text_color(),
-        );
-        legend_y += 24.0;
-    }
-}
-
-#[derive(Clone)]
-struct PlanTimeSlice {
-    name: String,
-    color: Color32,
-    seconds: f32,
-}
-
-#[derive(Clone)]
-struct PlanTimeSegment {
-    color: Color32,
-    seconds: f32,
-}
-
-fn build_plan_time_segments(history: &[CpuHistoryPoint]) -> Vec<PlanTimeSegment> {
-    build_plan_time_breakdown(history)
-        .into_iter()
-        .map(|slice| PlanTimeSegment {
-            color: slice.color,
-            seconds: slice.seconds,
-        })
-        .collect()
-}
-
-fn build_plan_time_breakdown(history: &[CpuHistoryPoint]) -> Vec<PlanTimeSlice> {
-    let mut totals: BTreeMap<String, PlanTimeSlice> = BTreeMap::new();
-    for pair in history.windows(2) {
-        let left = &pair[0];
-        let right = &pair[1];
-        let seconds = ((right.ts - left.ts).num_milliseconds().max(0) as f32) / 1000.0;
-        if seconds <= 0.0 {
-            continue;
-        }
-        totals
-            .entry(left.plan_name.clone())
-            .and_modify(|slice| {
-                slice.seconds += seconds;
-            })
-            .or_insert_with(|| PlanTimeSlice {
-                name: left.plan_name.clone(),
-                color: left.plan_kind.color(),
-                seconds,
-            });
-    }
-
-    let mut slices: Vec<_> = totals.into_values().collect();
-    slices.sort_by(|left, right| right.seconds.total_cmp(&left.seconds));
-    slices
+            ui.add_space(design::spacing::SECTION_GAP);
+            for slice in breakdown {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (swatch, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                    ui.painter_at(swatch).rect_filled(swatch, 2.0, slice.color);
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{} - {} ({:.0}%)",
+                            slice.name,
+                            format_duration(slice.seconds),
+                            (slice.seconds / total_seconds) * 100.0
+                        ))
+                        .wrap(),
+                    );
+                });
+            }
+        });
 }
 
 fn format_duration(seconds: f32) -> String {

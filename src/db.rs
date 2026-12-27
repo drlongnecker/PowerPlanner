@@ -2,11 +2,11 @@
 use crate::types::{CpuHistoryEnergyEstimate, CpuHistoryPoint, PowerEvent};
 use anyhow::Result;
 use chrono::{Local, TimeZone};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const DASHBOARD_SAMPLE_RETENTION_DAYS: i64 = 60;
+const DASHBOARD_SAMPLE_RETENTION_DAYS: i64 = 90;
 
 pub(crate) fn db_path() -> PathBuf {
     dirs::data_local_dir()
@@ -22,6 +22,13 @@ pub(crate) fn open() -> Result<Connection> {
     }
     let conn = Connection::open(&path)?;
     migrate(&conn)?;
+    prune_dashboard_samples(&conn, Local::now())?;
+    Ok(conn)
+}
+
+pub(crate) fn open_report() -> Result<Connection> {
+    let conn = Connection::open_with_flags(db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(conn)
 }
 
@@ -169,44 +176,50 @@ pub(crate) fn query_dashboard_samples_recent(
                 baseline_watts, baseline_cost_usd, estimated_savings_usd
          FROM dashboard_samples
          WHERE ts >= ?1
-         ORDER BY ts ASC",
+         ORDER BY ts ASC, id ASC",
     )?;
-    let rows = stmt.query_map(params![threshold.timestamp_millis()], |row| {
-        Ok(CpuHistoryPoint {
-            ts: Local.timestamp_millis_opt(row.get(0)?).unwrap(),
-            average_percent: row.get(1)?,
-            current_mhz: optional_mhz(row.get(2)?),
-            base_mhz: optional_mhz(row.get(3)?),
-            plan_kind: crate::types::CpuHistoryPlanKind::from_storage(row.get(4)?),
-            plan_name: row.get(5)?,
-            trigger: row.get(6)?,
-            energy: row_energy(row)?,
-        })
+    let rows = stmt.query_map(params![threshold.timestamp_millis()], row_dashboard_sample)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+pub(crate) fn query_report_samples(
+    conn: &Connection,
+    start_ms: i64,
+    end_ms: i64,
+    after: Option<(i64, i64)>,
+) -> Result<Vec<(i64, CpuHistoryPoint)>> {
+    let (cursor_ts, cursor_id) = after.unzip();
+    let lower_ms = cursor_ts.map_or(start_ms, |ts| start_ms.max(ts));
+    let mut stmt = conn.prepare_cached(
+        "SELECT ts, average_percent, current_mhz, base_mhz, plan_kind, plan_name, trigger,
+                estimated_watts, estimated_kwh, estimated_cost_usd,
+                baseline_watts, baseline_cost_usd, estimated_savings_usd, id
+         FROM dashboard_samples
+         WHERE ts >= ?1 AND ts < ?2 AND (?3 IS NULL OR (ts, id) > (?3, ?4))
+         ORDER BY ts ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![lower_ms, end_ms, cursor_ts, cursor_id], |row| {
+        Ok((row.get(13)?, row_dashboard_sample(row)?))
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
-pub(crate) fn query_all_dashboard_samples(conn: &Connection) -> Result<Vec<CpuHistoryPoint>> {
-    let mut stmt = conn.prepare(
-        "SELECT ts, average_percent, current_mhz, base_mhz, plan_kind, plan_name, trigger,
-                estimated_watts, estimated_kwh, estimated_cost_usd,
-                baseline_watts, baseline_cost_usd, estimated_savings_usd
-         FROM dashboard_samples
-         ORDER BY ts ASC",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(CpuHistoryPoint {
-            ts: Local.timestamp_millis_opt(row.get(0)?).unwrap(),
-            average_percent: row.get(1)?,
-            current_mhz: optional_mhz(row.get(2)?),
-            base_mhz: optional_mhz(row.get(3)?),
-            plan_kind: crate::types::CpuHistoryPlanKind::from_storage(row.get(4)?),
-            plan_name: row.get(5)?,
-            trigger: row.get(6)?,
-            energy: row_energy(row)?,
-        })
-    })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+fn row_dashboard_sample(row: &rusqlite::Row<'_>) -> rusqlite::Result<CpuHistoryPoint> {
+    let millis = row.get(0)?;
+    let ts = Local
+        .timestamp_millis_opt(millis)
+        .single()
+        .ok_or(rusqlite::Error::IntegralValueOutOfRange(0, millis))?;
+    Ok(CpuHistoryPoint {
+        ts,
+        average_percent: row.get(1)?,
+        current_mhz: optional_mhz(row.get(2)?),
+        base_mhz: optional_mhz(row.get(3)?),
+        plan_kind: crate::types::CpuHistoryPlanKind::from_storage(row.get(4)?),
+        plan_name: row.get(5)?,
+        trigger: row.get(6)?,
+        energy: row_energy(row)?,
+    })
 }
 
 fn row_energy(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<CpuHistoryEnergyEstimate>> {
@@ -390,55 +403,76 @@ mod tests {
     }
 
     #[test]
-    fn test_query_all_dashboard_samples_returns_ordered_rows() {
+    fn test_report_bounds_order_and_append_cursor() {
         let conn = in_memory();
-        let now = Local::now();
-        insert_dashboard_sample(
-            &conn,
-            &make_dashboard_sample(
-                now - Duration::minutes(2),
-                "Balanced",
-                "startup",
-                9.0,
-                CpuHistoryPlanKind::Standard,
-            ),
-        )
-        .unwrap();
-        insert_dashboard_sample(
-            &conn,
-            &make_dashboard_sample(
-                now - Duration::minutes(1),
-                "Power Saver",
-                "idle + quiet cpu",
-                4.0,
-                CpuHistoryPlanKind::LowPower,
-            ),
-        )
-        .unwrap();
+        let start_ms = 1_800_000_000_000;
+        let end_ms = start_ms + 1_000;
+        let insert = |ts_ms, name| {
+            insert_dashboard_sample(
+                &conn,
+                &make_dashboard_sample(
+                    Local.timestamp_millis_opt(ts_ms).unwrap(),
+                    name,
+                    "test",
+                    9.0,
+                    CpuHistoryPlanKind::Standard,
+                ),
+            )
+            .unwrap();
+        };
+        insert(start_ms - 1, "before");
+        insert(end_ms - 1, "last by time");
+        insert(start_ms, "first at start");
+        insert(start_ms, "second at start");
+        insert(end_ms, "at end");
 
-        let all = query_all_dashboard_samples(&conn).unwrap();
+        let rows = query_report_samples(&conn, start_ms, end_ms, None).unwrap();
+        let keys = |rows: &[(i64, CpuHistoryPoint)]| {
+            rows.iter()
+                .map(|(id, sample)| (sample.ts.timestamp_millis(), *id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&rows), [(start_ms, 3), (start_ms, 4), (end_ms - 1, 2)]);
 
-        assert_eq!(all.len(), 2);
-        assert!(all[0].ts <= all[1].ts);
-        assert_eq!(all[1].plan_kind, CpuHistoryPlanKind::LowPower);
+        let cursor = Some((start_ms, rows[0].0));
+        let rows = query_report_samples(&conn, start_ms, end_ms, cursor).unwrap();
+        assert_eq!(keys(&rows), [(start_ms, 4), (end_ms - 1, 2)]);
+
+        insert(end_ms - 1, "appended at last timestamp");
+        let cursor = Some((end_ms - 1, rows[1].0));
+        let rows = query_report_samples(&conn, start_ms, end_ms, cursor).unwrap();
+        assert_eq!(keys(&rows), [(end_ms - 1, 6)]);
     }
 
     #[test]
     fn test_insert_dashboard_sample_prunes_rows_older_than_retention_window() {
         let conn = in_memory();
-        let now = Local::now();
-        conn.execute(
-            "INSERT INTO dashboard_samples (ts, average_percent, plan_kind, plan_name, trigger)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                (now - Duration::days(61)).timestamp_millis(),
-                3.0_f32,
-                CpuHistoryPlanKind::LowPower.storage_value(),
-                "Power Saver",
-                "idle",
-            ],
-        )
-        .unwrap();
+        let now = Local.timestamp_millis_opt(1_800_000_000_000).unwrap();
+        let sixty_days_ago = now - Duration::days(60);
+        let ninety_days_ago = now - Duration::days(90);
+        let expired = ninety_days_ago - Duration::milliseconds(1);
+        for (ts, plan) in [
+            (expired, "Expired"),
+            (ninety_days_ago, "At 90 days"),
+            (sixty_days_ago - Duration::milliseconds(1), "Past 60 days"),
+            (sixty_days_ago, "At 60 days"),
+        ] {
+            conn.execute(
+                "INSERT INTO dashboard_samples (ts, average_percent, plan_kind, plan_name, trigger)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    ts.timestamp_millis(),
+                    3.0_f32,
+                    CpuHistoryPlanKind::LowPower.storage_value(),
+                    plan,
+                    "idle",
+                ],
+            )
+            .unwrap();
+        }
+        let mut event = make_event("Power Saver", "idle");
+        event.ts = expired;
+        insert_event(&conn, &event).unwrap();
 
         insert_dashboard_sample(
             &conn,
@@ -452,10 +486,20 @@ mod tests {
         )
         .unwrap();
 
-        let all = query_all_dashboard_samples(&conn).unwrap();
+        let rows = query_report_samples(&conn, expired.timestamp_millis(), i64::MAX, None).unwrap();
+        let plans: Vec<_> = rows
+            .iter()
+            .map(|(_, sample)| sample.plan_name.as_str())
+            .collect();
+        assert_eq!(
+            plans,
+            ["At 90 days", "Past 60 days", "At 60 days", "Balanced"]
+        );
 
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].plan_name, "Balanced");
+        let events = query_recent(&conn, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].ts, expired);
+        assert_eq!(events[0].plan_name, "Power Saver");
     }
 
     #[test]
@@ -495,9 +539,10 @@ mod tests {
 
         insert_dashboard_sample(&conn, &sample).unwrap();
 
-        let samples = query_all_dashboard_samples(&conn).unwrap();
-        assert_eq!(samples[0].current_mhz, Some(3200));
-        assert_eq!(samples[0].base_mhz, Some(3500));
-        assert_eq!(samples[0].average_percent, 16.0);
+        let samples =
+            query_report_samples(&conn, sample.ts.timestamp_millis(), i64::MAX, None).unwrap();
+        assert_eq!(samples[0].1.current_mhz, Some(3200));
+        assert_eq!(samples[0].1.base_mhz, Some(3500));
+        assert_eq!(samples[0].1.average_percent, 16.0);
     }
 }

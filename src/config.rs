@@ -7,6 +7,20 @@ use anyhow::Result as AnyResult;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub(crate) const ALL_RETAINED_MINUTES: u64 = 90 * 24 * 60;
+pub(crate) const REPORT_WINDOWS: [u64; 10] = [
+    15,
+    30,
+    60,
+    90,
+    120,
+    24 * 60,
+    7 * 24 * 60,
+    30 * 24 * 60,
+    60 * 24 * 60,
+    ALL_RETAINED_MINUTES,
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Config {
     pub general: GeneralConfig,
@@ -32,7 +46,7 @@ impl<'de> Deserialize<'de> for PlanTimeRangeMode {
             .as_str()
             .map(str::to_ascii_lowercase)
             .map(|value| match value.as_str() {
-                "all_retained" => Self::AllRetained,
+                "allretained" | "all_retained" => Self::AllRetained,
                 _ => Self::MatchUsageTrend,
             })
             .unwrap_or_default();
@@ -58,7 +72,7 @@ impl<'de> Deserialize<'de> for PowerUsageRangeMode {
             .as_str()
             .map(str::to_ascii_lowercase)
             .map(|value| match value.as_str() {
-                "all_retained" => Self::AllRetained,
+                "allretained" | "all_retained" => Self::AllRetained,
                 _ => Self::RecentMinutes,
             })
             .unwrap_or_default();
@@ -258,7 +272,7 @@ fn default_cpu_power_source_label() -> String {
 }
 
 fn is_supported_usage_trend_window_minutes(value: u64) -> bool {
-    matches!(value, 15 | 30 | 60 | 90 | 120)
+    REPORT_WINDOWS.contains(&value)
 }
 
 // Return type is `Result` because serde's `deserialize_with` requires it.
@@ -822,6 +836,33 @@ processes = []
             c.general.power_usage_range_mode,
             PowerUsageRangeMode::RecentMinutes
         );
+    }
+
+    #[test]
+    fn report_preferences_round_trip() {
+        let mut config = Config::default();
+        for (plan_time_mode, power_usage_mode) in [
+            (
+                PlanTimeRangeMode::MatchUsageTrend,
+                PowerUsageRangeMode::RecentMinutes,
+            ),
+            (
+                PlanTimeRangeMode::AllRetained,
+                PowerUsageRangeMode::AllRetained,
+            ),
+        ] {
+            config.general.plan_time_range_mode = plan_time_mode;
+            config.general.power_usage_range_mode = power_usage_mode;
+            for minutes in [15, 30, 60, 90, 120, 1_440, 10_080, 43_200, 86_400, 129_600] {
+                config.general.usage_trend_window_minutes = minutes;
+                let saved = toml::to_string(&config).unwrap();
+                let loaded: Config = toml::from_str(&saved).unwrap();
+
+                assert_eq!(loaded.general.usage_trend_window_minutes, minutes);
+                assert_eq!(loaded.general.plan_time_range_mode, plan_time_mode);
+                assert_eq!(loaded.general.power_usage_range_mode, power_usage_mode);
+            }
+        }
     }
 
     #[test]

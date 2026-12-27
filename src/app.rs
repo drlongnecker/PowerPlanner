@@ -29,6 +29,7 @@ pub(crate) struct PowerPlannerApp {
     window_hidden: bool,
     show_close_confirmation: bool,
     picker: crate::ui::watched::Picker,
+    reports: crate::ui::report::Reports,
 }
 
 impl PowerPlannerApp {
@@ -64,6 +65,7 @@ impl PowerPlannerApp {
             window_hidden: false,
             show_close_confirmation: false,
             picker: crate::ui::watched::Picker::default(),
+            reports: crate::ui::report::Reports::default(),
         }
     }
 }
@@ -249,12 +251,13 @@ impl eframe::App for PowerPlannerApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let state = &self.frame_state;
+            crate::ui::plan_controls(ui, state, &self.config, &self.cmd_tx);
             match self.nav {
                 Nav::Dashboard => {
-                    crate::ui::dashboard::render(ui, &state, &mut self.config, &self.cmd_tx);
+                    crate::ui::dashboard::render(ui, state, &mut self.config, &mut self.reports);
                 }
                 Nav::PowerUsage => {
-                    crate::ui::power_usage::render(ui, &state, &mut self.config, &self.cmd_tx);
+                    crate::ui::power_usage::render(ui, state, &mut self.config, &mut self.reports);
                 }
                 Nav::WatchedApps => {
                     self.picker

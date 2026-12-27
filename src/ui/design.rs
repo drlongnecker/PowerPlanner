@@ -497,14 +497,6 @@ pub(crate) enum CalloutTone {
     Warning,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum ChipTone {
-    Muted,
-    #[allow(dead_code)]
-    Accent,
-    Warning,
-}
-
 fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let u = 1.0 - t;
     Color32::from_rgb(
@@ -554,43 +546,6 @@ pub(crate) fn callout(
     });
 }
 
-pub(crate) fn metric_tile(ui: &mut Ui, label: &str, value: &str, accent: bool) {
-    let frame = {
-        let visuals = ui.visuals();
-        egui::Frame::none()
-            .fill(visuals.extreme_bg_color)
-            .stroke(egui::Stroke::new(
-                1.0,
-                visuals.noninteractive().bg_stroke.color,
-            ))
-            .rounding(radius::CONTROL)
-            .inner_margin(egui::Margin {
-                left: 14.0,
-                right: 14.0,
-                top: 12.0,
-                bottom: 12.0,
-            })
-    };
-    frame.show(ui, |ui| {
-        ui.label(
-            RichText::new(label)
-                .size(type_size::HELP)
-                .color(ui.visuals().weak_text_color()),
-        );
-        ui.add_space(6.0);
-        let value_color = if accent {
-            color::ACCENT
-        } else {
-            ui.visuals().text_color()
-        };
-        ui.label(
-            RichText::new(value)
-                .size(type_size::METRIC_VALUE)
-                .color(value_color),
-        );
-    });
-}
-
 pub(crate) fn info_row(ui: &mut Ui, label: &str, value: &str, mono: bool) {
     let value_font = if mono {
         egui::FontId::monospace(type_size::LABEL)
@@ -616,88 +571,4 @@ pub(crate) fn info_row(ui: &mut Ui, label: &str, value: &str, mono: bool) {
         let rt = if mono { rt.monospace() } else { rt };
         ui.label(rt);
     });
-}
-
-pub(crate) fn chip(ui: &mut Ui, text: &str, tone: ChipTone) -> egui::Response {
-    let weak_text = ui.visuals().weak_text_color();
-    let text_color = match tone {
-        ChipTone::Muted => weak_text,
-        ChipTone::Accent => color::ACCENT,
-        ChipTone::Warning => color::WARNING,
-    };
-    let extreme_bg = ui.visuals().extreme_bg_color;
-    let border_color = ui.visuals().noninteractive().bg_stroke.color;
-    let galley = ui.painter().layout_no_wrap(
-        text.to_string(),
-        egui::FontId::proportional(type_size::STATUS),
-        text_color,
-    );
-    let pad_x = 12.0_f32;
-    let height = 26.0_f32;
-    let desired = egui::vec2(galley.rect.width() + pad_x * 2.0, height);
-    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().rect(
-            rect,
-            egui::Rounding::same(radius::PILL),
-            extreme_bg,
-            egui::Stroke::new(1.0, border_color),
-        );
-        ui.painter().galley(
-            egui::pos2(
-                rect.left() + pad_x,
-                rect.center().y - galley.rect.height() / 2.0,
-            ),
-            galley,
-            text_color,
-        );
-    }
-    response
-}
-
-pub(crate) fn plan_pill(ui: &mut Ui, plan_name: &str) -> egui::Response {
-    let lower = plan_name.to_lowercase();
-    let weak_text = ui.visuals().weak_text_color();
-    let (text_color, mix): (Color32, f32) = if lower.contains("ultimate") {
-        (color::ACCENT, 0.60)
-    } else if lower.contains("high performance") {
-        (color::SUCCESS, 0.60)
-    } else if lower.contains("power saver") || lower.contains("low power") {
-        (weak_text, 0.0)
-    } else {
-        (color::WARNING, 0.60)
-    };
-    let base_border = ui.visuals().noninteractive().bg_stroke.color;
-    let extreme_bg = ui.visuals().extreme_bg_color;
-    let border_color = if mix > 0.0 {
-        blend_color(text_color, base_border, mix)
-    } else {
-        base_border
-    };
-    let galley = ui.painter().layout_no_wrap(
-        plan_name.to_string(),
-        egui::FontId::proportional(type_size::STATUS),
-        text_color,
-    );
-    let pad_x = 12.0_f32;
-    let height = 24.0_f32;
-    let desired = egui::vec2(galley.rect.width() + pad_x * 2.0, height);
-    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().rect(
-            rect,
-            egui::Rounding::same(radius::PILL),
-            extreme_bg,
-            egui::Stroke::new(1.0, border_color),
-        );
-        ui.painter().galley(
-            egui::pos2(
-                rect.left() + pad_x,
-                rect.center().y - galley.rect.height() / 2.0,
-            ),
-            galley,
-            text_color,
-        );
-    }
-    response
 }
