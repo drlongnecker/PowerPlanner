@@ -2,6 +2,7 @@
 use chrono::{DateTime, Local};
 use egui::Color32;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// A deduplicated snapshot of a running process (name + optional exe path).
 #[derive(Debug, Clone, Default)]
@@ -301,7 +302,8 @@ pub(crate) struct AppState {
     pub current_plan: Option<PowerPlan>,
     pub available_plans: Vec<PowerPlan>,
     pub matched_processes: Vec<String>,
-    pub all_running_processes: Vec<RunningProcess>,
+    pub all_running_processes: Arc<Vec<RunningProcess>>,
+    pub watch_rules: Arc<crate::watch::WatchRules>,
     pub hold_remaining_secs: Option<f32>,
     pub idle_for_secs: Option<f32>,
     pub cpu_average_percent: Option<f32>,
@@ -310,21 +312,23 @@ pub(crate) struct AppState {
     pub turbo_rescue_state: String,
     pub plan_processor_settings: std::collections::BTreeMap<String, Option<PlanProcessorSettings>>,
     pub ultimate_performance_setup: UltimatePerformanceSetupState,
-    pub cpu_history: VecDeque<CpuHistoryPoint>,
+    pub cpu_history: Arc<VecDeque<CpuHistoryPoint>>,
     pub low_power_ready_input: bool,
     pub low_power_ready_cpu: bool,
     pub battery: BatteryStatus,
     pub monitor_running: bool,
-    pub recent_events: VecDeque<PowerEvent>,
+    pub recent_events: Arc<VecDeque<PowerEvent>>,
     pub last_error: Option<String>,
+    pub manual_switch_error: Option<String>,
     pub forced_plan: Option<PowerPlan>,
 }
 
 impl AppState {
     pub(crate) fn push_event(&mut self, event: PowerEvent) {
-        self.recent_events.push_front(event);
-        if self.recent_events.len() > 50 {
-            self.recent_events.pop_back();
+        let events = Arc::make_mut(&mut self.recent_events);
+        events.push_front(event);
+        if events.len() > 50 {
+            events.pop_back();
         }
     }
 }

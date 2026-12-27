@@ -12,6 +12,7 @@ use crate::types::{
     MonitorCommand, PowerEvent, PowerPlan, ProcessorPresetDiagnostics,
     ProcessorPresetRecommendation, RunningProcess, UltimatePerformanceSetupState,
 };
+use crate::watch::WatchRules;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{mpsc, Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -147,7 +148,7 @@ pub(crate) struct MonitorState {
     pub current_plan_guid: String,
     pub forced_plan_guid: Option<String>,
     pub available_plans: Vec<PowerPlan>,
-    watchlist_lower: Vec<String>,
+    watch_rules: Arc<WatchRules>,
     low_power_busy_since: Option<Instant>,
     cpu_sampler_primed: bool,
     first_cpu_sample_at: Option<Instant>,
@@ -164,12 +165,7 @@ impl MonitorState {
         initial_guid: String,
         available_plans: Vec<PowerPlan>,
     ) -> Self {
-        let watchlist_lower = config
-            .watchlist
-            .processes
-            .iter()
-            .map(|s| s.to_lowercase())
-            .collect();
+        let watch_rules = Arc::new(WatchRules::new(&config.watchlist.processes));
         Self {
             config,
             last_match_at: None,
@@ -177,7 +173,7 @@ impl MonitorState {
             current_plan_guid: initial_guid,
             forced_plan_guid: None,
             available_plans,
-            watchlist_lower,
+            watch_rules,
             low_power_busy_since: None,
             cpu_sampler_primed: false,
             first_cpu_sample_at: None,
@@ -189,14 +185,9 @@ impl MonitorState {
         }
     }
 
-    fn rebuild_watchlist_lower(&mut self) {
-        self.watchlist_lower = self
-            .config
-            .watchlist
-            .processes
-            .iter()
-            .map(|s| s.to_lowercase())
-            .collect();
+    fn rebuild_watch_rules(&mut self, shared: &RwLock<AppState>) {
+        self.watch_rules = Arc::new(WatchRules::new(&self.config.watchlist.processes));
+        shared.write().unwrap().watch_rules = Arc::clone(&self.watch_rules);
     }
 
     fn seed_dashboard_history(&mut self, points: VecDeque<CpuHistoryPoint>, now: Instant) {
@@ -579,29 +570,65 @@ pub(crate) fn run(
     db_conn: rusqlite::Connection,
     power: Arc<dyn PowerApi>,
     repaint_ctx: Arc<OnceLock<egui::Context>>,
-) {
+) -> bool {
+    let mut processes = SysInfo::new();
+    run_with_scan(
+        config,
+        app_state,
+        rx,
+        db_conn,
+        power,
+        repaint_ctx,
+        move |details| get_running_processes(&mut processes, details),
+    )
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn run_with_scan(
+    config: Config,
+    app_state: Arc<RwLock<AppState>>,
+    rx: mpsc::Receiver<MonitorCommand>,
+    db_conn: rusqlite::Connection,
+    power: Arc<dyn PowerApi>,
+    repaint_ctx: Arc<OnceLock<egui::Context>>,
+    scan: impl FnMut(bool) -> Vec<RunningProcess> + Send + 'static,
+) -> bool {
     let idle_reader = WindowsIdleReader;
     let initial_guid = power
         .get_active_plan()
         .map_or_else(|_| config.general.standard_plan_guid.clone(), |p| p.guid);
 
     let available_plans = app_state.read().unwrap().available_plans.clone();
-    let initial_dashboard_history = app_state.read().unwrap().cpu_history.clone();
+    let initial_dashboard_history = (*app_state.read().unwrap().cpu_history).clone();
     let mut state = MonitorState::new(config, initial_guid, available_plans);
+    app_state.write().unwrap().watch_rules = Arc::clone(&state.watch_rules);
     state.seed_dashboard_history(initial_dashboard_history, Instant::now());
     let mut cpu_info = power.get_cpu_info().ok();
     let mut plan_processor_settings = refresh_plan_processor_settings(&*power, &state.config);
     let mut last_sanity = Instant::now();
     let mut last_process_refresh = stale_instant(PROCESS_REFRESH_INTERVAL);
-    let mut running: Vec<RunningProcess> = Vec::new();
+    let (scan_requests, scan_results) = spawn_scanner(scan);
+    let mut scanning = false;
     let mut matched: Vec<String> = Vec::new();
     let mut ui_repaint_enabled = true;
     let mut process_details_enabled = false;
     let mut last_ui_repaint = stale_instant(UI_REPAINT_INTERVAL);
 
+    let mut next_sample = Instant::now();
     loop {
-        // Drain commands before each tick
-        while let Ok(cmd) = rx.try_recv() {
+        let wake_at = if !scanning && (process_details_enabled || !state.watch_rules.is_empty()) {
+            next_sample.min(last_process_refresh + PROCESS_REFRESH_INTERVAL)
+        } else {
+            next_sample
+        };
+        let first_command = match rx.recv_timeout(wake_at.saturating_duration_since(Instant::now()))
+        {
+            Ok(command) => Some(command),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        };
+        let commands = first_command.into_iter().chain(rx.try_iter());
+        for cmd in commands {
             let cmd = match cmd {
                 MonitorCommand::ForceConfiguredStandard => {
                     MonitorCommand::ForcePlan(Some(state.config.general.standard_plan_guid.clone()))
@@ -612,52 +639,92 @@ pub(crate) fn run(
                 command => command,
             };
             match cmd {
-                MonitorCommand::Stop => return,
+                MonitorCommand::Stop => return true,
                 MonitorCommand::ForcePlan(Some(guid)) => {
-                    if power.set_active_plan(&guid).is_ok() {
-                        let plan_name = state
-                            .available_plans
-                            .iter()
-                            .find(|p| p.guid == guid)
-                            .map_or_else(|| guid.clone(), |p| p.name.clone());
-                        let (bat_on, bat_pct) = {
-                            let s = app_state.read().unwrap();
-                            (s.battery.on_battery, s.battery.percent)
-                        };
-                        let event = PowerEvent {
-                            ts: chrono::Local::now(),
-                            plan_guid: guid.clone(),
-                            plan_name,
-                            trigger: "manual".into(),
-                            on_battery: bat_on,
-                            battery_pct: bat_pct,
-                        };
-                        let _ = db::insert_event(&db_conn, &event);
-                        app_state.write().unwrap().push_event(event);
-                        state.forced_plan_guid = Some(guid.clone());
-                        state.current_plan_guid = guid;
+                    match power.set_active_plan(&guid) {
+                        Ok(()) => {
+                            let plan = state
+                                .available_plans
+                                .iter()
+                                .find(|p| p.guid == guid)
+                                .cloned()
+                                .unwrap_or_else(|| PowerPlan {
+                                    guid: guid.clone(),
+                                    name: guid.clone(),
+                                });
+                            state.forced_plan_guid = Some(guid.clone());
+                            state.current_plan_guid = guid.clone();
+                            let (bat_on, bat_pct) = {
+                                let s = app_state.read().unwrap();
+                                (s.battery.on_battery, s.battery.percent)
+                            };
+                            let event = PowerEvent {
+                                ts: chrono::Local::now(),
+                                plan_guid: guid,
+                                plan_name: plan.name.clone(),
+                                trigger: "manual".into(),
+                                on_battery: bat_on,
+                                battery_pct: bat_pct,
+                            };
+                            {
+                                let mut shared = app_state.write().unwrap();
+                                shared.current_plan = Some(plan.clone());
+                                shared.forced_plan = Some(plan);
+                                shared.manual_switch_error = None;
+                                shared.push_event(event.clone());
+                            }
+                            let _ = db::insert_event(&db_conn, &event);
+                        }
+                        Err(err) => {
+                            app_state.write().unwrap().manual_switch_error =
+                                Some(format!("Failed to switch power plan: {err}"));
+                        }
+                    }
+                    if let Some(ctx) = repaint_ctx.get() {
+                        ctx.request_repaint();
                     }
                 }
                 MonitorCommand::ForcePlan(None) => {
                     state.forced_plan_guid = None;
+                    let mut shared = app_state.write().unwrap();
+                    shared.forced_plan = None;
+                    shared.manual_switch_error = None;
+                    drop(shared);
+                    if let Some(ctx) = repaint_ctx.get() {
+                        ctx.request_repaint();
+                    }
                 }
                 MonitorCommand::UpdateWatchlist(list) => {
-                    state.config.watchlist.processes = list;
-                    state.rebuild_watchlist_lower();
-                    last_process_refresh = stale_instant(PROCESS_REFRESH_INTERVAL);
-                    if state.watchlist_lower.is_empty() {
-                        matched.clear();
+                    if state.config.watchlist.processes != list {
+                        state.config.watchlist.processes = list;
+                        state.rebuild_watch_rules(&app_state);
+                        last_process_refresh = stale_instant(PROCESS_REFRESH_INTERVAL);
+                        if state.watch_rules.is_empty() {
+                            matched.clear();
+                        }
                     }
                 }
                 MonitorCommand::UpdateConfig(cfg) => {
+                    let processor_plans_changed = state.config.general.standard_plan_guid
+                        != cfg.general.standard_plan_guid
+                        || state.config.general.performance_plan_guid
+                            != cfg.general.performance_plan_guid
+                        || state.config.general.low_power_plan_guid
+                            != cfg.general.low_power_plan_guid;
+                    let watchlist_changed =
+                        state.config.watchlist.processes != cfg.watchlist.processes;
                     state.config = cfg;
-                    state.rebuild_watchlist_lower();
-                    last_process_refresh = stale_instant(PROCESS_REFRESH_INTERVAL);
-                    if state.watchlist_lower.is_empty() {
-                        matched.clear();
+                    if watchlist_changed {
+                        state.rebuild_watch_rules(&app_state);
+                        last_process_refresh = stale_instant(PROCESS_REFRESH_INTERVAL);
+                        if state.watch_rules.is_empty() {
+                            matched.clear();
+                        }
                     }
-                    plan_processor_settings =
-                        refresh_plan_processor_settings(&*power, &state.config);
+                    if processor_plans_changed {
+                        plan_processor_settings =
+                            refresh_plan_processor_settings(&*power, &state.config);
+                    }
                 }
                 MonitorCommand::ApplyProcessorPreset {
                     guid,
@@ -711,17 +778,19 @@ pub(crate) fn run(
                     }
                 }
                 MonitorCommand::SetRunningProcessDetailsEnabled(enabled) => {
-                    process_details_enabled = enabled;
-                    last_process_refresh = stale_instant(PROCESS_REFRESH_INTERVAL);
-                    if !enabled {
-                        running.clear();
+                    if process_details_enabled != enabled {
+                        process_details_enabled = enabled;
+                        last_process_refresh = stale_instant(PROCESS_REFRESH_INTERVAL);
+                        if !enabled {
+                            // The UI must not retain paths after the picker closes.
+                            app_state.write().unwrap().all_running_processes = Arc::new(Vec::new());
+                        }
                     }
                 }
                 MonitorCommand::ForceConfiguredStandard
                 | MonitorCommand::ForceConfiguredPerformance => unreachable!(),
             }
         }
-
         let configured_poll = Duration::from_millis(state.config.general.poll_interval_ms)
             .max(MIN_MONITOR_POLL_INTERVAL);
         let poll = if ui_repaint_enabled {
@@ -730,7 +799,41 @@ pub(crate) fn run(
             configured_poll.max(BACKGROUND_POLL_INTERVAL)
         };
         let now = Instant::now();
-
+        // Enumerate processes on a short cadence. CPU sampling can stay fast without rebuilding
+        // the full process table and exe path list every monitor tick. Full path details are only
+        // needed for the visible Watched Apps tab; auto-switching only needs process names.
+        match scan_results.try_recv() {
+            Ok(result) => {
+                scanning = false;
+                if Arc::ptr_eq(&state.watch_rules, &result.rules)
+                    && result.details == process_details_enabled
+                {
+                    matched = result.matched;
+                    if let Some(snapshot) = result.snapshot {
+                        app_state.write().unwrap().all_running_processes = snapshot;
+                        if let Some(ctx) = repaint_ctx.get() {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("Process scanner stopped unexpectedly"),
+        }
+        if !scanning
+            && (process_details_enabled || !state.watch_rules.is_empty())
+            && now.duration_since(last_process_refresh) >= PROCESS_REFRESH_INTERVAL
+        {
+            scan_requests
+                .send((process_details_enabled, Arc::clone(&state.watch_rules)))
+                .expect("Process scanner stopped unexpectedly");
+            scanning = true;
+            last_process_refresh = now;
+        }
+        if now < next_sample {
+            continue;
+        }
+        next_sample = now + poll;
         state.sys.refresh_cpu();
         let cpu_usage = state.sys.global_cpu_info().cpu_usage();
         state.record_cpu_observation(now, cpu_usage);
@@ -743,27 +846,6 @@ pub(crate) fn run(
             cpu_info.as_ref().and_then(|info| info.base_mhz),
         );
 
-        // Enumerate processes on a short cadence. CPU sampling can stay fast without rebuilding
-        // the full process table and exe path list every monitor tick. Full path details are only
-        // needed for the visible Watched Apps tab; auto-switching only needs process names.
-        if now.duration_since(last_process_refresh) >= PROCESS_REFRESH_INTERVAL
-            && (process_details_enabled || !state.watchlist_lower.is_empty())
-        {
-            if process_details_enabled {
-                running = get_running_processes(&mut state.sys);
-                matched = match_watchlist(
-                    running.iter().map(|process| process.name.as_str()),
-                    &state.watchlist_lower,
-                );
-            } else {
-                let running_names = get_running_process_names(&mut state.sys);
-                matched = match_watchlist(
-                    running_names.iter().map(String::as_str),
-                    &state.watchlist_lower,
-                );
-            }
-            last_process_refresh = now;
-        }
         let has_match = !matched.is_empty();
 
         if has_match {
@@ -853,23 +935,31 @@ pub(crate) fn run(
                 });
 
             let history_trigger = state.current_trigger_description(&matched, idle_for, now);
-            if let Some(point) = state.record_cpu_history(
+            let recorded_history = if let Some(point) = state.record_cpu_history(
                 now,
                 &history_trigger,
                 cpu_frequency,
                 cpu_info.as_ref().and_then(|info| info.base_mhz),
             ) {
                 let _ = db::insert_dashboard_sample(&db_conn, &point);
-            }
+                true
+            } else {
+                false
+            };
+            let published_history = recorded_history.then(|| {
+                Arc::new(
+                    state
+                        .dashboard_cpu_history
+                        .iter()
+                        .map(|sample| sample.point.clone())
+                        .collect(),
+                )
+            });
 
+            let published_matched = matched.clone();
             let mut s = app_state.write().unwrap();
             s.current_plan = current_plan;
-            s.matched_processes.clone_from(&matched);
-            if process_details_enabled {
-                s.all_running_processes.clone_from(&running);
-            } else if !s.all_running_processes.is_empty() {
-                s.all_running_processes.clear();
-            }
+            s.matched_processes = published_matched;
             s.hold_remaining_secs = hold_remaining;
             s.idle_for_secs = Some(idle_for.as_secs_f32());
             s.cpu_average_percent = cpu_average_percent;
@@ -880,12 +970,11 @@ pub(crate) fn run(
                 cpu_info.as_ref().and_then(|info| info.base_mhz),
                 cpu_frequency,
             );
-            s.plan_processor_settings = plan_processor_settings.clone();
-            s.cpu_history = state
-                .dashboard_cpu_history
-                .iter()
-                .map(|sample| sample.point.clone())
-                .collect();
+            s.plan_processor_settings
+                .clone_from(&plan_processor_settings);
+            if let Some(history) = published_history {
+                s.cpu_history = history;
+            }
             s.low_power_ready_input = low_power_ready_input;
             s.low_power_ready_cpu = low_power_ready_cpu;
             s.battery = battery;
@@ -909,65 +998,84 @@ pub(crate) fn run(
                 last_ui_repaint = now;
             }
         }
-
-        std::thread::sleep(poll);
     }
 }
 
-fn get_running_processes(sys: &mut SysInfo) -> Vec<RunningProcess> {
-    sys.refresh_processes();
-    let mut seen = std::collections::HashSet::new();
-    let mut result: Vec<RunningProcess> = sys
-        .processes()
-        .values()
-        .filter_map(|p| {
-            let name = p.name().to_string();
-            if seen.insert(name.to_lowercase()) {
-                let path = p
-                    .exe()
-                    .and_then(|e| e.to_str())
-                    .map(std::string::ToString::to_string);
-                Some(RunningProcess { name, path })
-            } else {
-                None
-            }
-        })
-        .collect();
-    result.sort_by_key(|a| a.name.to_lowercase());
-    result
+struct ScanResult {
+    details: bool,
+    rules: Arc<WatchRules>,
+    matched: Vec<String>,
+    snapshot: Option<Arc<Vec<RunningProcess>>>,
 }
 
-fn get_running_process_names(sys: &mut SysInfo) -> Vec<String> {
-    sys.refresh_processes();
-    let mut seen = std::collections::HashSet::new();
-    let mut result: Vec<String> = sys
-        .processes()
-        .values()
-        .filter_map(|process| {
-            let name = process.name();
-            if seen.insert(name.to_lowercase()) {
-                Some(name.to_string())
-            } else {
-                None
+fn spawn_scanner(
+    mut scan: impl FnMut(bool) -> Vec<RunningProcess> + Send + 'static,
+) -> (
+    mpsc::Sender<(bool, Arc<WatchRules>)>,
+    mpsc::Receiver<ScanResult>,
+) {
+    let (requests, request_rx) = mpsc::channel::<(bool, Arc<WatchRules>)>();
+    let (result_tx, results) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("process-scanner".into())
+        .spawn(move || {
+            while let Ok((details, rules)) = request_rx.recv() {
+                let processes = scan(details);
+                let matched = if rules.is_empty() {
+                    Vec::new()
+                } else {
+                    processes
+                        .iter()
+                        .filter(|process| rules.matches(&process.name))
+                        .map(|process| process.name.clone())
+                        .collect()
+                };
+                let snapshot = details.then(|| Arc::new(processes));
+                if result_tx
+                    .send(ScanResult {
+                        details,
+                        rules,
+                        matched,
+                        snapshot,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
-        .collect();
-    result.sort_by_key(|name| name.to_lowercase());
-    result
+        .expect("Unable to start process scanner");
+    (requests, results)
 }
 
-fn match_watchlist<'a>(
-    running_names: impl Iterator<Item = &'a str>,
-    watchlist_lower: &[String],
-) -> Vec<String> {
-    if watchlist_lower.is_empty() {
-        return vec![];
+fn get_running_processes(sys: &mut SysInfo, details: bool) -> Vec<RunningProcess> {
+    let refresh = sysinfo::ProcessRefreshKind::new();
+    let refresh = if details {
+        refresh.with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+    } else {
+        refresh
+    };
+    sys.refresh_processes_specifics(refresh);
+    let mut processes = BTreeMap::new();
+    for process in sys.processes().values() {
+        let path = details.then(|| process.exe()?.to_str()).flatten();
+        match processes.entry(process.name().to_lowercase()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(RunningProcess {
+                    name: process.name().to_owned(),
+                    path: path.map(str::to_owned),
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                if let Some(path) = path.filter(|_| entry.get().path.is_none()) {
+                    let entry = entry.get_mut();
+                    entry.name = process.name().to_owned();
+                    entry.path = Some(path.to_owned());
+                }
+            }
+        }
     }
-
-    running_names
-        .filter(|name| watchlist_lower.contains(&name.to_lowercase()))
-        .map(str::to_string)
-        .collect()
+    processes.into_values().collect()
 }
 
 fn refresh_plan_processor_settings(
@@ -1616,5 +1724,67 @@ mod tests {
                 .is_none()
         );
         assert_eq!(power.get_active_plan().unwrap().guid, "balanced-guid");
+    }
+
+    #[test]
+    fn manual_switch_wakes_monitor_during_stalled_scan_and_five_second_poll() {
+        let mut config = test_config();
+        config.general.poll_interval_ms = 5_000;
+        config.watchlist.processes.push("game.exe".into());
+        let (started, scan_started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let app_state = Arc::new(RwLock::new(crate::types::AppState::default()));
+        let (tx, rx) = mpsc::channel();
+        let power = Arc::new(crate::power::mock::MockPowerApi::new());
+        let db_conn = rusqlite::Connection::open_in_memory().unwrap();
+        db_conn
+            .execute_batch(
+                "CREATE TABLE power_events (
+                    id INTEGER PRIMARY KEY, ts INTEGER, plan_guid TEXT, plan_name TEXT,
+                    trigger TEXT, on_battery INTEGER, battery_pct INTEGER
+                );",
+            )
+            .unwrap();
+        let monitor_state = Arc::clone(&app_state);
+        let monitor = std::thread::spawn(move || {
+            run_with_scan(
+                config,
+                monitor_state,
+                rx,
+                db_conn,
+                power,
+                Arc::new(OnceLock::new()),
+                move |_| {
+                    let _ = started.send(());
+                    let _ = blocked.recv();
+                    Vec::new()
+                },
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !app_state.read().unwrap().monitor_running {
+            assert!(
+                Instant::now() < deadline,
+                "monitor did not complete first sample"
+            );
+            std::thread::yield_now();
+        }
+
+        scan_started.recv_timeout(Duration::from_secs(1)).unwrap();
+        let sent_at = Instant::now();
+        tx.send(MonitorCommand::ForcePlan(Some("perf-guid".into())))
+            .unwrap();
+        let deadline = sent_at + Duration::from_millis(500);
+        while app_state.read().unwrap().forced_plan.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "manual command waited for sample deadline"
+            );
+            std::thread::yield_now();
+        }
+
+        tx.send(MonitorCommand::Stop).unwrap();
+        assert!(monitor.join().unwrap());
+        release.send(()).unwrap();
     }
 }

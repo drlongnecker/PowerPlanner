@@ -14,6 +14,7 @@ mod scheduler;
 mod tray;
 mod types;
 mod ui;
+mod watch;
 
 use power::{PowerApi, WindowsPowerApi};
 use std::sync::{mpsc, Arc, OnceLock, RwLock};
@@ -74,8 +75,8 @@ fn main() {
     let app_state = Arc::new(RwLock::new(types::AppState {
         available_plans: available_plans.clone(),
         current_plan: initial_plan,
-        recent_events: initial_events,
-        cpu_history: initial_cpu_history,
+        recent_events: Arc::new(initial_events),
+        cpu_history: Arc::new(initial_cpu_history),
         ..Default::default()
     }));
 

@@ -72,8 +72,8 @@ pub(crate) struct Tray {
 impl Tray {
     pub(crate) fn new() -> Result<Self> {
         let show = MenuItem::new("Show Window", true, None);
-        let balanced = MenuItem::new("Force Balanced", true, None);
-        let perf = MenuItem::new("Force High Performance", true, None);
+        let balanced = MenuItem::new("Standard", true, None);
+        let perf = MenuItem::new("High Performance", true, None);
         let resume = MenuItem::new("Resume Auto", true, None);
         let exit = MenuItem::new("Exit", true, None);
 

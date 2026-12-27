@@ -11,6 +11,7 @@ const WATERMARK_PNG: &[u8] = include_bytes!("../assets/logo-mark-mono.png");
 
 pub(crate) struct PowerPlannerApp {
     pub state: Arc<RwLock<AppState>>,
+    frame_state: AppState,
     pub cmd_tx: mpsc::Sender<MonitorCommand>,
     pub config: Config,
     pub nav: Nav,
@@ -27,6 +28,7 @@ pub(crate) struct PowerPlannerApp {
     eco_qos_enabled: Option<bool>,
     window_hidden: bool,
     show_close_confirmation: bool,
+    picker: crate::ui::watched::Picker,
 }
 
 impl PowerPlannerApp {
@@ -44,6 +46,7 @@ impl PowerPlannerApp {
 
         Self {
             state,
+            frame_state: AppState::default(),
             cmd_tx,
             config,
             nav: Nav::default(),
@@ -60,6 +63,7 @@ impl PowerPlannerApp {
             eco_qos_enabled: None,
             window_hidden: false,
             show_close_confirmation: false,
+            picker: crate::ui::watched::Picker::default(),
         }
     }
 }
@@ -127,11 +131,13 @@ impl eframe::App for PowerPlannerApp {
             }
         }
 
+        if let Ok(state) = self.state.try_read() {
+            self.frame_state = state.clone();
+        }
+
         if let Some(ref tray) = self.tray {
             let name = self
-                .state
-                .read()
-                .unwrap()
+                .frame_state
                 .current_plan
                 .as_ref()
                 .map_or_else(|| "Unknown".into(), |p| p.name.clone());
@@ -233,10 +239,16 @@ impl eframe::App for PowerPlannerApp {
         if self.nav == Nav::Settings && self.last_nav != Nav::Settings {
             let _ = self.cmd_tx.send(MonitorCommand::RefreshPlans);
         }
+        if self.nav != Nav::WatchedApps && self.last_nav == Nav::WatchedApps {
+            self.picker = crate::ui::watched::Picker::default();
+        }
+        self.set_monitor_process_details_enabled(
+            !self.window_hidden && !minimized && self.nav == Nav::WatchedApps,
+        );
         self.last_nav = self.nav.clone();
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            let state = self.state.read().unwrap();
+            let state = &self.frame_state;
             match self.nav {
                 Nav::Dashboard => {
                     crate::ui::dashboard::render(ui, &state, &mut self.config, &self.cmd_tx);
@@ -245,13 +257,14 @@ impl eframe::App for PowerPlannerApp {
                     crate::ui::power_usage::render(ui, &state, &mut self.config, &self.cmd_tx);
                 }
                 Nav::WatchedApps => {
-                    crate::ui::watched::render(ui, &state, &self.cmd_tx, &mut self.config);
+                    self.picker
+                        .render(ui, state, &self.cmd_tx, &mut self.config);
                 }
                 Nav::Settings => {
                     crate::ui::settings::render(ui, &mut self.config, &self.cmd_tx, &state);
                 }
                 Nav::History => {
-                    crate::ui::history::render(ui, &state);
+                    crate::ui::history::render(ui, state);
                 }
             }
         });

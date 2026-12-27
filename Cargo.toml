@@ -24,6 +24,7 @@ dirs = "5"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.15"
 egui_extras = "0.28"
+regex = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
